@@ -493,7 +493,8 @@ def declare_attn(
             complete, before the residual update (a sandwich norm). The next
             stage's input runs it, so no fused add + norm takes that input.
             Requires ALWAYS_PARTIAL.
-        tp_group: Head partition; ATTN_TP by default, TP for full-TP consumers.
+        tp_group: Head partition; ATTN_TP by default, ATTN_CP within a CP
+            replica, or TP for full-TP consumers.
         ordinary_tp_group: Optional head partition on ordinary (unsharded)
             batches, e.g. replicated prefill attention dispatched to TP decode.
         attn_tp_gather: Implementation of the gather over attention TP into
@@ -771,8 +772,16 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             if parallel.attn_cp_size == parallel.tp_size and parallel.attn_cp_size > 1
             else SumGroup.TP
         )
+    elif tp_group is SumGroup.ATTN_CP:
+        # KDA scans all rows of this DP replica in sequence order. Only
+        # its CP group owns partial heads for these requests.
+        compute_rows = Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=axes)
+        group = SumGroup.ATTN_CP
+        owes = get_parallel().attn_cp_size > 1
     elif tp_group is not SumGroup.ATTN_TP:
-        raise ValueError("attention heads must be partitioned over ATTN_TP or TP")
+        raise ValueError(
+            "attention heads must be partitioned over ATTN_TP, ATTN_CP or TP"
+        )
     # On a CP extend a token-order stage takes the whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
     if in_token_order:

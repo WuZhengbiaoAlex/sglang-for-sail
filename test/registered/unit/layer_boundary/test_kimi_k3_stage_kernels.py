@@ -16,6 +16,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.layer_boundary import BatchVariant, layer_stack
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
+from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.ops import attn_tp_gather_input, keep_output
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
@@ -134,6 +135,58 @@ class TestKimiK3StageKernels(CustomTestCase):
         gather = getattr(path.output_move, "keywords", {}).get("gather")
         fusions = tuple(f.run for f in step.keywords["read_fusions"])
         return step.func, fusions, gather
+
+    def test_kda_only_gathers_and_sums_within_its_dp_replica(self):
+        parallel = fixture.parallel_of(
+            attn_dp=2,
+            attn_tp=1,
+            attn_cp=16,
+            moe_ep_size=32,
+            moe_tp_size=1,
+            enable_dense_mlp_attn_tp=True,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            cp_strategy="interleave",
+        )
+        parallel.attn_tp_group.rank_in_group = 0
+        parallel.attn_tp_group.world_size = 1
+        config = SimpleNamespace(**vars(CONFIG))
+        config.is_kda_layer = lambda _: True
+        config.attn_res_block_size = 4
+        dense = moe_layer(bank=True, sp_moe=False, all_reduce_fusion=False)
+        layer = moe_layer(bank=True, sp_moe=False, all_reduce_fusion=False)
+        bank = AttnBank()
+        with (
+            k3_planning(parallel, a2a=True, dsa_cp=True),
+            patch.object(k3_sp_collective, "enabled", return_value=False),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            patch("sglang.srt.layers.linear.get_parallel", return_value=parallel),
+            patch.object(kimi_k3, "is_dp_attention_enabled", return_value=True),
+            patch.object(kimi_k3, "_shards_moe_rows", return_value=False),
+            patch.object(kimi_k3, "_uses_ep_a2a", return_value=True),
+            layer_stack(
+                final_read=AttnBankOutputRead(bank, None, None, fixture.Norm())
+            ),
+        ):
+            dense._declare_stages(config, 0, bank)
+            layer._declare_stages(config, 1, bank)
+
+        attn, ffn = layer.attn_boundary, layer.ffn_boundary
+        for variant in (BatchVariant.CONTEXT_PARALLEL, BatchVariant.ORDINARY):
+            with self.subTest(variant=variant):
+                dense_out = dense.ffn_boundary.plan.paths[variant].output
+                self.assertIsNone(dense_out.group)
+                self.assertEqual(
+                    dense_out.layout, ffn.plan.paths[variant].output.layout
+                )
+                out = attn.plan.paths[variant].output
+                self.assertEqual(out.layout.sharded, {TokenAxis.ATTN_DP})
+                self.assertIs(out.group, SumGroup.ATTN_CP)
+                self.assertIs(
+                    ffn.plan.paths[variant].entry.declared_sum, SumGroup.ATTN_CP
+                )
+        rows = ffn.plan.paths[BatchVariant.CONTEXT_PARALLEL].output.layout.sharded
+        self.assertEqual(rows, {TokenAxis.ATTN_DP, TokenAxis.ATTN_CP})
 
     def test_the_standard_path_keeps_the_boundary_collectives(self):
         for sp_moe in (True, False):

@@ -65,7 +65,8 @@ def _build_layers(parallel):
     with (
         fixture.planning(parallel),
         get_parallel().override(
-            enable_cp_tp_group_sharing=parallel.enable_cp_tp_group_sharing
+            enable_cp_tp_group_sharing=parallel.enable_cp_tp_group_sharing,
+            attn_dp_size=parallel.attn_dp_size,
         ),
         layer_stack(),
     ):
