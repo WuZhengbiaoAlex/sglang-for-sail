@@ -8,6 +8,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups import cp_tp_group_sharing_hook
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import resolve_cp_tp_group_sharing
 from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.arg_groups.model_overrides import deepseek_v2
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import override_platform
@@ -40,13 +41,13 @@ def _args(**kwargs):
     return ServerArgs(**(base | kwargs))
 
 
-def _resolve(args, model):
+def _resolve(args, model, num_heads=64):
     hook = cp_tp_group_sharing_hook
     with (
         patch.object(
             hook,
             "mambaish_config",
-            return_value=SimpleNamespace(linear_attn_config={"num_heads": 64}),
+            return_value=SimpleNamespace(linear_attn_config={"num_heads": num_heads}),
         ),
         patch.object(hook, "with_phase"),
         patch.object(hook, "declare_resolution") as declare,
@@ -72,6 +73,43 @@ class TestKimiK31CpTpGroupSharing(CustomTestCase):
     def test_integrated_prefill_with_dflash(self):
         declare = self._resolve(_args(speculative_algorithm="DFLASH"))
         self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_ppu_cp16_with_two_attention_replicas(self):
+        shape = dict(tp_size=32, ep_size=32, attn_dp_size=2, attn_cp_size=16)
+        args = _args(**shape, moe_a2a_backend="megamoe")
+        model_config = SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
+        )
+        with (
+            override_platform(is_sail=True, is_npu=False, is_xpu=False, is_hip=False),
+            patch.object(deepseek_v2, "current_platform") as device,
+        ):
+            device.get_device_name.return_value = "M890L"
+            overrides = deepseek_v2._deepseek_family_overrides(args, model_config)
+            self.assertEqual(overrides["attn_cp_size"], 16)
+            # 48 heads divide evenly over a local CP16 group, but not TP32.
+            fields = _resolve(args, _K31, num_heads=48).call_args.kwargs
+            self.assertTrue(fields["enable_cp_tp_group_sharing"])
+            self.assertTrue(fields["enable_dense_mlp_attn_tp"])
+            deep_ep = _resolve(_args(**shape, moe_a2a_backend="deepep"), _K31)
+            self.assertTrue(deep_ep.call_args.kwargs["enable_cp_tp_group_sharing"])
+            with self.assertRaisesRegex(ValueError, "moe-a2a-backend"):
+                _resolve(_args(**shape, moe_a2a_backend="none"), _K31)
+            with self.assertRaisesRegex(ValueError, "must be divisible"):
+                _resolve(args, _K31, num_heads=24)
+            with self.assertRaisesRegex(ValueError, "CP to cover every rank"):
+                _resolve(_args(tp_size=32, attn_cp_size=8, attn_dp_size=2), _K31)
+            with self.assertRaisesRegex(ValueError, "CP to cover every rank"):
+                _resolve(args, _GLM5)
+            device.get_device_name.return_value = "810E"
+            with self.assertRaisesRegex(AssertionError, "single machine"):
+                deepseek_v2._deepseek_family_overrides(args, model_config)
+
+        with (
+            override_platform(is_sail=False),
+            self.assertRaisesRegex(ValueError, "CP to cover every rank"),
+        ):
+            _resolve(args, _K31)
 
     def test_rejects_other_speculative_algorithms(self):
         with self.assertRaisesRegex(ValueError, "only supports.*DFLASH"):

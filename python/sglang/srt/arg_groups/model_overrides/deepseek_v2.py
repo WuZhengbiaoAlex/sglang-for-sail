@@ -132,14 +132,24 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     )
                 else:
                     assert cfg.dp_size == 1, (
-                        "interleave DSA CP does not support DP attention."
+                        "interleave DSA CP requires --dp-size 1; "
+                        "use --attn-dp-size for attention replicas."
                     )
                 if not (
-                    current_platform.is_sail()
+                    get_platform().is_sail
                     and "810E" in current_platform.get_device_name()
                 ):
-                    assert cfg.tp_size <= 16, (
-                        "Context parallelism currently supports up to 16 devices across at most two nodes."
+                    # K3.1 interleave CP on PPU stays within each attention-DP
+                    # replica. The shared EP group can span more devices.
+                    max_tp = 16
+                    if (
+                        model_arch == "KimiK31ForConditionalGeneration"
+                        and get_platform().is_sail
+                        and cfg.cp_strategy == "interleave"
+                    ):
+                        max_tp *= cfg.attn_dp_size
+                    assert cfg.tp_size <= max_tp, (
+                        "Context parallelism supports up to 16 devices per CP group."
                     )
                 else:
                     assert cfg.tp_size <= 16, (

@@ -201,6 +201,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "enable_attn_tp_input_scattered",
                     "disable_attn_tp_gather",
                     "enable_dp_lm_head",
+                    "enable_dense_mlp_attn_tp",
                     "enable_tp_lm_head_all_to_all",
                     "moe_a2a_backend",
                     "ep_size",
