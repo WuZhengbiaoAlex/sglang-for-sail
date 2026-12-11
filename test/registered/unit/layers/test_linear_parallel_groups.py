@@ -61,6 +61,54 @@ class TestLinearParallelGroups(CustomTestCase):
         layer.weight.weight_loader(layer.weight, self.weight)
         torch.testing.assert_close(layer.weight, self.weight[4:])
 
+    def test_kimi_kda_head_weights_and_cache_repeat_on_each_cp_replica(self):
+        from sglang.srt.configs.kimi_linear import KimiLinearConfig
+        from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
+
+        config = KimiLinearConfig(
+            num_hidden_layers=1,
+            linear_attn_config={
+                "kda_layers": [1],
+                "full_attn_layers": [],
+                "num_heads": 32,
+                "head_dim": 4,
+                "short_conv_kernel_size": 4,
+                "use_full_rank_gate": True,
+            },
+        )
+        heads = torch.arange(32, dtype=torch.float32)
+        channels = torch.arange(128, dtype=torch.float32)
+        for rank in (0, 15, 16, 31):
+            cp = rank % 16
+            with parallel_scope(
+                tp_size=32,
+                tp_rank=rank,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                moe_ep_size=32,
+                moe_ep_rank=rank,
+                attn_dp_size=2,
+                attn_dp_rank=rank // 16,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_cp_size=16,
+                attn_cp_rank=cp,
+                attn_cp_group=SimpleNamespace(rank_in_group=cp, world_size=16),
+                enable_cp_tp_group_sharing=True,
+            ):
+                layer = KimiK3DeltaAttention(0, 8, config)
+                shape = config.mamba2_cache_params.shape
+
+            self.assertEqual(shape.temporal, (2, 4, 4))
+            self.assertEqual(shape.conv, [(3, 24)])
+            self.assertEqual(layer.attn.num_v_heads, 2)
+            self.assertEqual(rank_size(layer.qkv_conv1d), (cp, 16))
+            self.assertEqual(rank_size(layer.o_proj), (cp, 16))
+            layer.A_log.weight_loader(layer.A_log, heads)
+            layer.dt_bias.weight_loader(layer.dt_bias, channels)
+            torch.testing.assert_close(layer.A_log.flatten(), heads.chunk(16)[cp])
+            torch.testing.assert_close(layer.dt_bias, channels.chunk(16)[cp])
+
     def test_packed_loaders_partition_each_logical_weight(self):
         merged = MergedColumnParallelLinear(
             8, [8, 4], bias=False, parallel_group="attn_tp"
@@ -383,6 +431,57 @@ class TestLinearParallelGroups(CustomTestCase):
                     )
                     self.assertEqual(dim, -1)
                     other.all_gather.assert_not_called()
+
+    def test_cp_projection_collectives_stay_in_the_replica(self):
+        cp = SimpleNamespace(
+            world_size=2, rank_in_group=1, all_gather=Mock(), all_reduce=Mock()
+        )
+        with (
+            parallel_scope(
+                attn_cp_size=2,
+                attn_cp_rank=1,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_cp_group=cp,
+            ),
+            patch(
+                "sglang.srt.layers.linear.use_symmetric_memory",
+                return_value=nullcontext(),
+            ) as allocator,
+            patch(
+                "sglang.srt.layers.linear.is_allocation_symmetric", return_value=True
+            ),
+        ):
+            column = ColumnParallelLinear(
+                8, 8, bias=False, gather_output=True, parallel_group="attn_cp"
+            )
+            column.weight.weight_loader(column.weight, self.weight)
+            column(self.x)
+            shard, dim = cp.all_gather.call_args.args
+            torch.testing.assert_close(shard, F.linear(self.x, self.weight[4:]))
+            self.assertEqual(dim, -1)
+
+            row = RowParallelLinear(
+                8,
+                8,
+                bias=False,
+                input_is_parallel=False,
+                reduce_results=False,
+                parallel_group="attn_cp",
+            )
+            row.weight.weight_loader(row.weight, self.weight)
+            partial = F.linear(self.x[:, 4:], self.weight[:, 4:])
+            torch.testing.assert_close(row(self.x)[0], partial)
+            cp.all_reduce.assert_not_called()
+            allocator.assert_called_with(cp, disabled=True)
+            for decode in (False, True):
+                row.reduce_results = not decode
+                row.use_decode_attn_tp = decode
+                cp.all_reduce.reset_mock()
+                row(self.x)
+                cp.all_reduce.assert_called_once()
+                torch.testing.assert_close(cp.all_reduce.call_args.args[0], partial)
+                allocator.assert_called_with(cp, disabled=False)
 
     def test_row_uses_attention_group_and_preserves_reduction_overrides(self):
         bias = torch.arange(8, dtype=torch.float32)

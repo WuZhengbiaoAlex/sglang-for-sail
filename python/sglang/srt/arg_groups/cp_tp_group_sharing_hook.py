@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model integration and topology checks for CP-TP group sharing: prefill CP
-for hybrid linear-attention models where the CP group is the TP group."""
+"""Validate prefill CP for hybrid models that shard recurrent heads over CP."""
 
 from typing import Any
 
@@ -15,11 +14,8 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
 
-# Architectures whose model code implements CP-TP group sharing: the CP group
-# is the TP group, the residual stream / attention / indexer are CP-sharded,
-# MoE and linear attention keep their TP partition (the linear attention
-# gathers the sequence where its recurrence needs it). Model ports register
-# here; every other model keeps the ordinary prefill CP path.
+# These models shard token rows for attention and gather the sequence for
+# recurrent heads. Other models keep the ordinary prefill CP path.
 _KIMI_LINEAR_MODELS: set[str] = {
     "KimiLinearForCausalLM",
     "KimiK3LinearForCausalLM",
@@ -49,11 +45,25 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
-    # Attention DP or attention TP would leave the CP group narrower than TP.
-    if view.attn_cp_size != cfg.tp_size:
+    # K3.1 on PPU can replicate the linear-attention heads across attention
+    # DP. Every replica then owns a full sequence and shards its heads over CP.
+    replica_cp = (
+        arch == "KimiK31ForConditionalGeneration"
+        and view.attn_dp_size > 1
+        and get_platform().is_sail
+    )
+    replicas = view.attn_dp_size if replica_cp else 1
+    if view.attn_cp_size * replicas != cfg.tp_size:
         raise ValueError(
-            "CP-TP group sharing requires --attn-cp-size == --tp-size, got "
-            f"attn_cp_size={view.attn_cp_size}, tp_size={cfg.tp_size}."
+            "CP-TP group sharing requires CP to cover every rank in the linear "
+            f"attention group, got attn_cp_size={view.attn_cp_size}, "
+            f"attn_dp_size={view.attn_dp_size}, tp_size={cfg.tp_size}."
+        )
+    if replica_cp and view.moe_a2a_backend not in ("deepep", "megamoe"):
+        # Both PPU backends enforce EP=TP in handle_a2a_moe and dispatch
+        # local token rows. The TP-only MoE gathers rows from unrelated DPs.
+        raise ValueError(
+            "Kimi-K3.1 CP with attention DP requires --moe-a2a-backend deepep or megamoe."
         )
     qwen_interleave_moe = (
         arch == "Qwen4ExpForConditionalGeneration"
@@ -197,14 +207,18 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         }
     else:
         heads = {"num_heads": linear_config.linear_attn_config["num_heads"]}
-    # Linear attention keeps its TP head partition over the whole TP group.
+    # All recurrent heads must be present in each group that shares a sequence.
     for name, count in heads.items():
-        if count % cfg.tp_size:
+        if count % view.attn_cp_size:
             raise ValueError(
-                f"{name}={count} must be divisible by --tp-size={cfg.tp_size}."
+                f"{name}={count} must be divisible by --attn-cp-size={view.attn_cp_size}."
             )
 
     fields = {"enable_cp_tp_group_sharing": True}
+    if replica_cp:
+        # The dense MLP consumes local CP rows. Its reduction must never sum
+        # different sequences across the attention-DP boundary.
+        fields["enable_dense_mlp_attn_tp"] = True
     if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
         # These sequence collectives still have batch-dependent sizes.
         fields["cuda_graph_config"] = with_phase(

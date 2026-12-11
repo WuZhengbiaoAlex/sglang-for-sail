@@ -176,9 +176,9 @@ class Parallel(msgspec.Struct):
         bool,
         Arg(
             help="(Derived) CP-TP group sharing: prefill CP for hybrid "
-            "linear-attention models where the CP group is the TP group; the "
-            "residual stream, attention and indexer are CP-sharded while MoE "
-            "and linear attention keep TP. Resolved from the model architecture.",
+            "linear-attention models. The CP group shards token rows for "
+            "attention and heads for linear attention within each supported "
+            "replica. Resolved from the model architecture.",
             no_cli=True,
             resolvable=True,
         ),
@@ -246,7 +246,10 @@ class Parallel(msgspec.Struct):
     ] = None
     enable_dense_mlp_attn_tp: A[
         bool,
-        "Shard dense MLP weights across the attention TP group under DP attention.",
+        Arg(
+            help="Shard dense MLP weights across the attention TP group under DP attention.",
+            resolvable=True,
+        ),
     ] = False
     kda_dwdp_size: A[
         Optional[int],

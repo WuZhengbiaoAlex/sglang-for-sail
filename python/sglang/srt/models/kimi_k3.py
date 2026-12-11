@@ -366,12 +366,8 @@ def _lead_with_rows_copy(
 
 
 def _dense_mlp_parallel_group() -> str:
-    """The group the dense layers' MLP shards over: a K3 MLP's group when it
-    is not given one. The Ascend path shards the dense MLP inside each
-    attention-TP replica.  The GPU K3 refactor instead gathers all DP rows
-    and shards this one dense layer over the full TP group.  Keep the GPU
-    default, but allow the NPU launcher to retain the proven attention-TP
-    layout without a device-type branch in shared model code."""
+    """Place the dense MLP on local requests when attention-DP placement is
+    enabled. Otherwise the stage gathers DP rows for a full-TP MLP."""
     return (
         "attn_tp"
         if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled()
@@ -2001,7 +1997,7 @@ class KimiK3DeltaAttention(nn.Module):
         self.tp_size = get_parallel().tp_size
         # KDA is an attention layer: head-sharded params follow the
         # attention-TP group, matching the mamba state cache sizing. Under
-        # CP-TP group sharing the heads are sharded over the TP group instead.
+        # CP-TP group sharing the CP ranks in each DP replica own the heads.
         self.head_group = linear_attn_parallel_group()
         self.head_tp_size = linear_attn_tp_size()
         self.head_tp_rank = linear_attn_tp_rank()
@@ -2253,9 +2249,8 @@ class KimiK3DeltaAttention(nn.Module):
             reduce_results=False,
             quant_config=quant_config,
             parallel_group=self.head_group,
-            # Symmetric memory of the attention-TP group, which sums the output;
-            # off under all_reduce_fusion, whose caller owns the output buffer,
-            # and when the TP group sums it.
+            # When the heads span a CP group, the boundary sums the output
+            # and the row projection skips symmetric allocation.
             use_dp_attention_reduce=not self.all_reduce_fusion
             and self.head_group == "attn_tp",
             prefix=f"{prefix}.o_proj",
@@ -3241,11 +3236,13 @@ def _stage_facts(
                 else bank.ffn_update
             ),
         )
-    if config.is_kda_layer(layer_idx) and linear_attn_parallel_group() == "tp":
-        # KDA heads span the TP group (the group the layer constructor
-        # partitions them over), which is the prefill-CP group: the layer
-        # reads full context and its output sums over TP.
-        attn_ops["tp_group"] = SumGroup.TP
+    if config.is_kda_layer(layer_idx):
+        # The recurrent scan needs the whole sequence for each local head.
+        head_group = linear_attn_parallel_group()
+        if head_group == "attn_cp":
+            attn_ops["tp_group"] = SumGroup.ATTN_CP
+        elif head_group == "tp":
+            attn_ops["tp_group"] = SumGroup.TP
     return (
         declare_attn(
             **attn_ops,

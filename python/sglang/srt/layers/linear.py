@@ -87,7 +87,7 @@ class ReplicatedParallelGroup(msgspec.Struct, frozen=True):
 
 
 LinearParallelGroup = (
-    Literal["tp", "attn_tp", "replicated", "shared_experts_tp"]
+    Literal["tp", "attn_tp", "attn_cp", "replicated", "shared_experts_tp"]
     | ReplicatedParallelGroup
 )
 
@@ -135,7 +135,7 @@ def _resolve_linear_group(
     if parallel_group == "replicated":
         return None
     name = "tp" if parallel_group is None else parallel_group
-    if name not in ("tp", "attn_tp", "shared_experts_tp"):
+    if name not in ("tp", "attn_tp", "attn_cp", "shared_experts_tp"):
         raise ValueError(f"Unknown linear parallel_group: {parallel_group!r}")
     parallel = get_parallel()
     try:
@@ -671,6 +671,8 @@ class ColumnParallelLinear(LinearBase):
             # All-gather across the partitions.
             if self.parallel_group == "replicated":
                 output = output_parallel
+            elif self.parallel_group == "attn_cp":
+                output = get_parallel().attn_cp_group.all_gather(output_parallel, -1)
             elif self.parallel_group == "attn_tp":
                 output = get_parallel().attn_tp_group.all_gather(output_parallel, -1)
             elif self.parallel_group == "tp":
@@ -1833,7 +1835,15 @@ class RowParallelLinear(LinearBase):
             output_bias = self.bias if self.skip_bias_add else None
             return output, output_bias
 
-        if self.use_dp_attention_reduce:
+        if self.parallel_group == "attn_cp":
+            # CP replicas may process different numbers of tokens. Keep the
+            # allocator inside the replica, or skip it for a deferred row sum.
+            symm_ctx = use_symmetric_memory(
+                get_parallel().attn_cp_group,
+                disabled=not (self.reduce_results or self.use_decode_attn_tp)
+                or not is_allocation_symmetric(),
+            )
+        elif self.use_dp_attention_reduce:
             symm_ctx = use_symmetric_memory(get_parallel().attn_tp_group)
         else:
             symm_ctx = use_symmetric_memory(
@@ -1878,7 +1888,9 @@ class RowParallelLinear(LinearBase):
             and not skip_all_reduce
             and not should_skip_mlp_all_reduce()
         ):
-            if self.use_dp_attention_reduce:
+            if self.parallel_group == "attn_cp":
+                output = get_parallel().attn_cp_group.all_reduce(output_parallel)
+            elif self.use_dp_attention_reduce:
                 output = get_parallel().attn_tp_group.all_reduce(output_parallel)
             else:
                 quantize_communications = (
