@@ -5045,9 +5045,7 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
 
 
 class TestKimiK3DcpSpeculativeAttentionMode(CustomTestCase):
-    """Under DCP only cutedsl_mla (the decode backend) can serve target-verify /
-    draft-extend; the default "prefill" mode would route them to trtllm_mla,
-    which refuses DCP with q_len > 1."""
+    """DCP verification must use a decode backend that returns shard-local LSE."""
 
     @staticmethod
     def _overrides(**fields):
@@ -5081,6 +5079,15 @@ class TestKimiK3DcpSpeculativeAttentionMode(CustomTestCase):
         overrides = self._overrides(speculative_algorithm="EAGLE3")
         self.assertEqual(overrides["speculative_attention_mode"], "decode")
         self.assertEqual(overrides["decode_attention_backend"], "cutedsl_mla")
+
+    def test_ppu_dspark_uses_dense_flashmla_for_dcp_verify(self):
+        overrides = self._overrides(
+            speculative_algorithm="DSPARK", dcp_comm_backend="a2a"
+        )
+        self.assertEqual(overrides["prefill_attention_backend"], "fa3")
+        self.assertEqual(overrides["decode_attention_backend"], "flashmla")
+        self.assertEqual(overrides["speculative_attention_mode"], "decode")
+        self.assertTrue(overrides["dcp_replicate_q_proj"])
 
 
 class TestKimiK31DcpOverrides(CustomTestCase):

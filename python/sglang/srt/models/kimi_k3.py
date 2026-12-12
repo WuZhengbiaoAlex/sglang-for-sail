@@ -10,6 +10,7 @@ import logging
 import re
 from array import array
 from collections.abc import Iterable
+from datetime import timedelta
 from functools import cached_property
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -3909,6 +3910,13 @@ class KimiK3LinearForCausalLM(nn.Module):
 
             sail_enable_kimi_dense_fp8(self.model.layers)
             self._in_memory_weight_update_error = SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
+        self._pending_mega_moe_load_barrier = (
+            get_platform().is_sail
+            and config.dsa_config is None
+            and get_moe_a2a_backend().is_megamoe()
+            and get_parallel().moe_ep_size > 1
+            and get_exec().moe.elastic_ep_backend is None
+        )
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
         self.pp_group = get_parallel().pp_group
@@ -4351,6 +4359,23 @@ class KimiK3LinearForCausalLM(nn.Module):
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
                 if layer.mlp._use_mega_moe:
+                    if self._pending_mega_moe_load_barrier:
+                        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+                            _resolve_unbalanced_model_loading_timeout_s,
+                        )
+
+                        # Start the symmetric-memory rendezvous only after every
+                        # expert rank has finished reading its checkpoint.
+                        parallel = get_parallel()
+                        timeout_s = _resolve_unbalanced_model_loading_timeout_s(
+                            parallel.dist_timeout
+                        )
+                        torch.distributed.monitored_barrier(
+                            group=parallel.moe_ep_group.cpu_group,
+                            timeout=timedelta(seconds=timeout_s),
+                            wait_all_ranks=True,
+                        )
+                        self._pending_mega_moe_load_barrier = False
                     # Under prefill CP the shared EP workspace must count
                     # against the KV budget, not first appear during warmup or
                     # graph capture. Other MegaMoE recipes are sized with the

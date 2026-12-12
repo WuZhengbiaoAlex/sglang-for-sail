@@ -785,9 +785,10 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
     # On a CP extend a token-order stage takes the whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
     if in_token_order:
-        if get_parallel().attn_dp_size > 1:
+        if get_parallel().attn_dp_size > 1 and tp_group is not SumGroup.ATTN_CP:
             raise NotImplementedError("a token-order attention under attention DP")
-        compute_rows = full
+        # Restore sequence order within the CP group that owns the request.
+        compute_rows = Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=axes)
     declaration = StageContract(
         InputContract(
             compute_rows,

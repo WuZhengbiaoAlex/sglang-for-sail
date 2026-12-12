@@ -75,11 +75,7 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                     f"not validated under DCP (got {ragged_mode.value!r})."
                 )
 
-            # DSPARK target-verify + draft-extend must run on the decode
-            # (cutedsl_mla) backend, whose _run_decode_kernel implements the DCP
-            # signature (causal_seqs / cp_world / cp_rank). The default
-            # "prefill" routes verify to trtllm_mla, whose base _run_decode_kernel
-            # lacks that DCP path (TypeError: unexpected kwarg 'causal_seqs').
+            # Target VERIFY needs per-query causal lengths on each KV shard.
             overrides["speculative_attention_mode"] = "decode"
 
         if get_platform().is_sail and cfg.speculative_algorithm == "EAGLE3":
@@ -93,7 +89,16 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             return overrides
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
-        if decode_backend == "cutedsl_mla" or decode_backend is None:
+        if (
+            get_platform().is_sail
+            and cfg.speculative_algorithm in (None, "DSPARK")
+            and decode_backend in (None, "flashmla")
+        ):
+            overrides.update(
+                prefill_attention_backend=prefill_backend or "fa3",
+                decode_attention_backend="flashmla",
+            )
+        elif decode_backend == "cutedsl_mla" or decode_backend is None:
             _require_kimi_k3_cutedsl_dcp_support()
             logger.info(
                 "Kimi-K3 DCP keeps decode attention backend 'cutedsl_mla' "

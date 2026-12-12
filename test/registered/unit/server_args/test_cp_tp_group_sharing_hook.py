@@ -53,6 +53,35 @@ def _resolve(args, model, num_heads=64):
     return declare
 
 
+class TestKimiK3CpTpGroupSharing(CustomTestCase):
+    def test_ppu_replicates_zigzag_k3_over_shared_experts(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+        )
+        cfg = dict(
+            tp_size=32,
+            attn_cp_size=16,
+            attn_dp_size=2,
+            ep_size=32,
+            cp_strategy="zigzag",
+            prefill_attention_backend="fa3",
+            moe_a2a_backend="megamoe",
+        )
+        with override_platform(is_sail=True):
+            fields = _resolve(_args(**cfg), model, num_heads=48).call_args.kwargs
+            self.assertTrue(fields["enable_cp_tp_group_sharing"])
+            self.assertTrue(fields["enable_dense_mlp_attn_tp"])
+            with self.assertRaisesRegex(ValueError, "--cp-strategy zigzag"):
+                _resolve(_args(**(cfg | {"cp_strategy": "interleave"})), model)
+            with self.assertRaisesRegex(ValueError, "absorbed MLA"):
+                _resolve(_args(**(cfg | {"prefill_attention_backend": "dsa"})), model)
+        with (
+            override_platform(is_sail=False),
+            self.assertRaisesRegex(ValueError, "CP to cover every rank"),
+        ):
+            _resolve(_args(**cfg), model)
+
+
 class TestKimiK31CpTpGroupSharing(CustomTestCase):
     def _resolve(self, args):
         return _resolve(args, _K31)

@@ -190,6 +190,8 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    # Some platforms implement absorbed MLA with a separate paged kernel.
+    _forward_paged_mla_cp = None
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -2536,7 +2538,25 @@ class FlashAttentionBackend(AttentionBackend):
                     q_nope = q_all[:, :, : layer.v_head_dim]
                     q_rope = q_all[:, :, layer.v_head_dim :]
 
-                if cp_active:
+                if (
+                    cp_active
+                    and self._forward_paged_mla_cp is not None
+                    and q.dtype == torch.bfloat16
+                    and (layer.head_dim, layer.v_head_dim) == (576, 512)
+                    and causal
+                    and not is_swa_layer
+                    and not layer.logit_cap
+                ):
+                    assert not use_cascade_attn
+                    o = self._forward_paged_mla_cp(
+                        q_nope,
+                        q_rope,
+                        paged_view(kv_cache, self.page_size),
+                        page_table,
+                        forward_batch.attn_cp_metadata,
+                        layer.scaling,
+                    )
+                elif cp_active:
                     # MLA CP: q is rank-local zigzag-split; run the
                     # absorbed-MLA kernel twice (prev/next halves) against
                     # the full latent KV pool through the selected strategy.

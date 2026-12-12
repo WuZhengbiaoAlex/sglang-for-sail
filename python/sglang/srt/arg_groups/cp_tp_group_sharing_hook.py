@@ -45,10 +45,10 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
-    # K3.1 on PPU can replicate the linear-attention heads across attention
-    # DP. Every replica then owns a full sequence and shards its heads over CP.
+    # K3 and K3.1 on PPU shard the recurrent heads within each CP replica.
+    # Their MLA layers retain the model-specific zigzag or interleave layout.
     replica_cp = (
-        arch == "KimiK31ForConditionalGeneration"
+        arch in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
         and view.attn_dp_size > 1
         and get_platform().is_sail
     )
@@ -63,7 +63,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         # Both PPU backends enforce EP=TP in handle_a2a_moe and dispatch
         # local token rows. The TP-only MoE gathers rows from unrelated DPs.
         raise ValueError(
-            "Kimi-K3.1 CP with attention DP requires --moe-a2a-backend deepep or megamoe."
+            "Kimi CP with attention DP requires --moe-a2a-backend deepep or megamoe."
         )
     qwen_interleave_moe = (
         arch == "Qwen4ExpForConditionalGeneration"
@@ -119,13 +119,12 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         "moe-dp-size > 1": cfg.moe_dp_size > 1,
     }
     if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
+        cp_ep = qwen_interleave_moe or replica_cp
         unsupported |= {
             # On the TP-only path:
             # The MoE runs TP experts on rows gathered over the TP group.
-            "ep-size > 1": not qwen_interleave_moe and view.ep_size > 1,
-            "moe-a2a-backend": (
-                not qwen_interleave_moe and view.moe_a2a_backend != "none"
-            ),
+            "ep-size > 1": not cp_ep and view.ep_size > 1,
+            "moe-a2a-backend": not cp_ep and view.moe_a2a_backend != "none",
             # Waterfill can turn on DeepEP and EP after this hook.
             "enable-waterfill": cfg.enable_waterfill,
             # Prefill only: a decode node serves plain TP.
@@ -140,7 +139,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         elif is_kimi_linear:
             unsupported |= {
                 "pp-size > 1": cfg.pp_size > 1,
-                "attn-dp-size > 1": view.attn_dp_size > 1,
+                "attn-dp-size > 1": view.attn_dp_size > 1 and not replica_cp,
                 "disaggregation-mode != null": cfg.disaggregation_mode != "null",
             }
     elif arch == "Glm5NextForConditionalGeneration":
