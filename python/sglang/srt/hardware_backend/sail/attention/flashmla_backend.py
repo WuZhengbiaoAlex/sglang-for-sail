@@ -5,9 +5,11 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
+from sglang.kernels.ops.attention.dcp_kernels import create_mla_kv_page_table_for_dcp
 from sglang.kernels.ops.attention.kv_indices import (
     create_flashmla_kv_indices_triton,
     get_num_kv_index_blocks_flashmla,
+    get_num_page_per_block_flashmla,
 )
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
 from sglang.srt.hardware_backend.sail.attention.flash_mla import (
@@ -21,6 +23,8 @@ from sglang.srt.layers.attention.flashmla_backend import (
     FlashMLADecodeMetadata,
     FlashMLAMultiStepDraftBackend,
 )
+from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -47,6 +51,12 @@ class SailFlashMLABackend(FlashMLABackend):
         from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 
         hf_config = model_runner.model_config.hf_config
+        self.is_k3_dcp_target = (
+            not model_runner.is_draft_worker
+            and self.dcp_world_size > 1
+            and "KimiK3ForConditionalGeneration"
+            in (getattr(hf_config, "architectures", None) or ())
+        )
         self.is_dflash_mla_draft = bool(
             model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash_family()
@@ -159,6 +169,135 @@ class SailFlashMLABackend(FlashMLABackend):
 
     def _call_flash_mla_with_kvcache(self, **kwargs):
         return flash_mla_with_kvcache(**kwargs)
+
+    def _uses_dense_dcp(self, mode):
+        return self.is_k3_dcp_target and (
+            mode.is_target_verify() or mode.is_decode_or_idle()
+        )
+
+    def _dcp_table_width(self):
+        max_local_keys = triton.cdiv(self.req_to_token.shape[1], self.dcp_world_size)
+        return triton.cdiv(max_local_keys, PAGE_SIZE)
+
+    def init_cuda_graph_state(self, max_bs, max_num_tokens, block_kv_indices=None):
+        if self.is_k3_dcp_target:
+            # Each VERIFY query has its own bound in this rank's interleaved KV.
+            rows = max(max_num_tokens, max_bs * (self.num_draft_tokens or 1))
+            block_kv_indices = torch.zeros(
+                (rows, self._dcp_table_width()), dtype=torch.int32, device=self.device
+            )
+            self._graph_dcp_lengths = torch.zeros(
+                rows, dtype=torch.int32, device=self.device
+            )
+        super().init_cuda_graph_state(max_bs, max_num_tokens, block_kv_indices)
+
+    def _init_dense_dcp_metadata(self, batch, *, graph):
+        bs = batch.batch_size
+        requests = batch.req_pool_indices[:bs]
+        lengths = batch.seq_lens[:bs].to(torch.int32)
+        rank = get_parallel().dcp_rank
+        if batch.forward_mode.is_target_verify():
+            # seq_lens excludes the draft block. Query j may see the prefix and
+            # draft tokens 0..j. Adjacent queries can have identical local lengths.
+            width = batch.spec_info.draft_token_num
+            lengths = get_dcp_chain_spec_lens(
+                lengths + width, width, self.dcp_world_size, rank
+            )
+            requests = requests.repeat_interleave(width)
+        else:
+            lengths = get_dcp_lens(lengths, self.dcp_world_size, rank)
+        rows = lengths.numel()
+        if graph:
+            # The graph reads these addresses on each replay.
+            stable = self._graph_dcp_lengths[:rows]
+            stable.copy_(lengths)
+            lengths = stable
+            table = self.cuda_graph_kv_indices[:rows]
+        else:
+            table = self._eager_block_kv_indices(rows, self._dcp_table_width())
+
+        if rows:
+            v2p = self.runner_ids.full_v2p_table
+            create_mla_kv_page_table_for_dcp[
+                (rows, get_num_kv_index_blocks_flashmla(table.shape[1], PAGE_SIZE))
+            ](
+                self.req_to_token,
+                requests,
+                lengths,
+                table,
+                v2p,
+                self.req_to_token.stride(0),
+                table.stride(0),
+                PHYSICAL_PAGE_SIZE=PAGE_SIZE,
+                DCP_SIZE=self.dcp_world_size,
+                DCP_RANK=rank,
+                PAGES_PER_BLOCK=get_num_page_per_block_flashmla(PAGE_SIZE),
+                HAS_V2P=v2p is not None,
+            )
+        scheduler, splits = self._call_get_mla_metadata(
+            lengths, self.num_q_heads * self.dcp_world_size, 1, is_fp8_kvcache=False
+        )
+        self.forward_metadata = FlashMLADecodeMetadata(
+            scheduler, splits, table, lengths
+        )
+
+    def init_forward_metadata(self, forward_batch):
+        if self._uses_dense_dcp(forward_batch.forward_mode):
+            return self._init_dense_dcp_metadata(forward_batch, graph=False)
+        return super().init_forward_metadata(forward_batch)
+
+    def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
+        if self._uses_dense_dcp(forward_batch.forward_mode):
+            return self._init_dense_dcp_metadata(forward_batch, graph=True)
+        return super().init_forward_metadata_out_graph(forward_batch, in_capture)
+
+    def _forward_dense_dcp(self, q, k, v, layer, batch, save_kv_cache, q_rope, k_rope):
+        meta = self.forward_metadata
+        lengths = meta.seq_lens_k
+        rows, heads = lengths.numel(), layer.tp_q_head_num
+        total = q.shape[0]
+        if not rows:
+            return q.new_zeros((total, heads * layer.v_head_dim)), torch.full(
+                (total, heads), -torch.inf, dtype=torch.float32, device=q.device
+            )
+        if save_kv_cache and k is not None:
+            # The MLA pool filters owners and translates virtual slots. Keep its
+            # physical-id marker and exclude attention-TP padding from the write.
+            loc = KVWriteLoc(
+                batch.out_cache_loc[:rows], physical=batch.out_cache_loc_is_physical
+            )
+            writer = self.kv_layers.layer(layer.layer_id)
+            if k_rope is None:
+                writer.store(layer, loc, k[:rows], v[:rows])
+            else:
+                writer.store_mla(layer, loc, k[:rows], k_rope[:rows])
+        query = q[:rows].reshape(rows, heads, -1)
+        if q_rope is not None:
+            query = concat_mla_absorb_q_general(
+                query, q_rope[:rows].reshape(rows, heads, -1)
+            )
+        partial, lse = self._call_flash_mla_with_kvcache(
+            q=query.reshape(rows, 1, heads, layer.head_dim),
+            k_cache=paged_view(self.kv_layers.read(layer.layer_id).key(), PAGE_SIZE),
+            block_table=meta.block_kv_indices,
+            cache_seqlens=lengths,
+            head_dim_v=layer.v_head_dim,
+            tile_scheduler_metadata=meta.flashmla_metadata,
+            num_splits=meta.num_splits,
+            softmax_scale=layer.scaling,
+            causal=False,
+        )
+        # The vendor returns +inf for an empty shard; the A2A softmax merge
+        # requires its identity partial (zero output, negative infinite LSE).
+        empty = lengths[:, None] == 0
+        partial = partial.reshape(rows, -1).masked_fill_(empty, 0)
+        lse = lse.reshape(rows, heads).masked_fill_(empty, -torch.inf)
+        if total != rows:
+            partial = torch.nn.functional.pad(partial, (0, 0, 0, total - rows))
+            lse = torch.nn.functional.pad(
+                lse, (0, 0, 0, total - rows), value=-torch.inf
+            )
+        return partial, lse
 
     def _apply_decode_target_verify_metadata(
         self,
@@ -275,6 +414,10 @@ class SailFlashMLABackend(FlashMLABackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
     ):
+        if self._uses_dense_dcp(forward_batch.forward_mode):
+            return self._forward_dense_dcp(
+                q, k, v, layer, forward_batch, save_kv_cache, q_rope, k_rope
+            )
         q, save_kv_cache = self._absorb_rope(
             q, k, layer, forward_batch, save_kv_cache, q_rope, k_rope
         )
@@ -293,6 +436,10 @@ class SailFlashMLABackend(FlashMLABackend):
     ):
         if self.is_dflash_mla_draft and layer.sliding_window_size >= 0:
             return self._forward_ppu_dflash_sliding_window(
+                q, k, v, layer, forward_batch, save_kv_cache, q_rope, k_rope
+            )
+        if self._uses_dense_dcp(forward_batch.forward_mode):
+            return self._forward_dense_dcp(
                 q, k, v, layer, forward_batch, save_kv_cache, q_rope, k_rope
             )
         if forward_batch.forward_mode == ForwardMode.EXTEND:

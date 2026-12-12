@@ -17,7 +17,12 @@ from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.layer_boundary import BatchVariant, layer_stack
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
-from sglang.srt.layers.layer_boundary.ops import attn_tp_gather_input, keep_output
+from sglang.srt.layers.layer_boundary.ops import (
+    attn_tp_gather_input,
+    cp_gather_in_token_order,
+    cp_take_back_in_token_order,
+    keep_output,
+)
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
@@ -137,6 +142,11 @@ class TestKimiK3StageKernels(CustomTestCase):
         return step.func, fusions, gather
 
     def test_kda_only_gathers_and_sums_within_its_dp_replica(self):
+        for strategy in ("interleave", "zigzag"):
+            with self.subTest(strategy=strategy):
+                self._check_replica_kda(strategy)
+
+    def _check_replica_kda(self, strategy):
         parallel = fixture.parallel_of(
             attn_dp=2,
             attn_tp=1,
@@ -146,7 +156,7 @@ class TestKimiK3StageKernels(CustomTestCase):
             enable_dense_mlp_attn_tp=True,
             enable_prefill_cp=True,
             enable_cp_tp_group_sharing=True,
-            cp_strategy="interleave",
+            cp_strategy=strategy,
         )
         parallel.attn_tp_group.rank_in_group = 0
         parallel.attn_tp_group.world_size = 1
@@ -187,6 +197,13 @@ class TestKimiK3StageKernels(CustomTestCase):
                 )
         rows = ffn.plan.paths[BatchVariant.CONTEXT_PARALLEL].output.layout.sharded
         self.assertEqual(rows, {TokenAxis.ATTN_DP, TokenAxis.ATTN_CP})
+        if strategy == "zigzag":
+            cp = BatchVariant.CONTEXT_PARALLEL
+            self.assertIs(attn.plan.paths[cp].entry.input_move, cp_gather_in_token_order)
+            step = ffn.plan.paths[cp].entry.prepare.keywords["step"]
+            move = step.keywords["move"]
+            self.assertIs(move.func, cp_take_back_in_token_order)
+            self.assertIs(move.keywords["group"], SumGroup.ATTN_CP)
 
     def test_the_standard_path_keeps_the_boundary_collectives(self):
         for sp_moe in (True, False):
