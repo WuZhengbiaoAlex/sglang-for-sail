@@ -50,7 +50,7 @@ def _load_forward_extend(flash_mla):
         n
         for n in sail.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in ("_absorb_rope", "forward_extend")
+        and n.name in ("_uses_dense_dcp", "_absorb_rope", "forward_extend")
     ]
     module = ast.Module(
         body=[
@@ -143,6 +143,7 @@ class TestDSparkFlashMLALayout(CustomTestCase):
             kv_cache_dim=4,
             kv_lora_rank=2,
             is_fp8_kvcache=False,
+            is_k3_dcp_target=False,
             is_dflash_mla_draft=False,
             forward_metadata=SimpleNamespace(
                 block_kv_indices=torch.arange(bs).view(bs, 1),
