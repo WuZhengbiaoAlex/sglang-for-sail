@@ -62,6 +62,18 @@ class SailFlashMLABackend(FlashMLABackend):
             and model_runner.spec_algorithm.is_dflash_family()
             and parse_dflash_draft_config(draft_hf_config=hf_config).is_mla
         )
+        layer_types = getattr(hf_config, "layer_types", None)
+        self.is_dflash_mla_sliding_only = bool(
+            self.is_dflash_mla_draft
+            and (
+                (layer_types and all(t == "sliding_attention" for t in layer_types))
+                or (
+                    not layer_types
+                    and getattr(hf_config, "use_sliding_window", False)
+                    and (getattr(hf_config, "sliding_window", None) or -1) >= 0
+                )
+            )
+        )
         if self.is_dflash_mla_draft and not self.causal:
             raise ValueError("SAIL FlashMLA DFLASH requires causal MLA draft layers.")
         if self.is_fp8_kvcache:
@@ -308,6 +320,20 @@ class SailFlashMLABackend(FlashMLABackend):
         seq_lens_cpu: Optional[torch.Tensor],
         forward_mode: ForwardMode,
     ):
+        if self.is_dflash_mla_sliding_only and (
+            forward_mode.is_draft_extend_v2() or forward_mode.is_target_verify()
+        ):
+            # _forward_ppu_dflash_sliding_window builds its own sparse window
+            # indices and only reads block_kv_indices.shape[0] for bs; skip
+            # the unused Triton KV-index table and FlashMLA scheduler metadata.
+            self.forward_metadata = FlashMLADecodeMetadata(
+                None,
+                None,
+                self.cuda_graph_kv_indices[:bs, :1],
+                None,
+            )
+            return
+
         seq_lens = seq_lens[:bs]
         seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
 
@@ -372,8 +398,10 @@ class SailFlashMLABackend(FlashMLABackend):
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Reset the scheduler metadata before capture so that its lazy
         # initialization in the first kernel call is recorded into the graph.
-        if isinstance(self.forward_metadata, FlashMLADecodeMetadata):
-            assert self.forward_metadata.flashmla_metadata is not None
+        if (
+            isinstance(self.forward_metadata, FlashMLADecodeMetadata)
+            and self.forward_metadata.flashmla_metadata is not None
+        ):
             metadata = self.forward_metadata.flashmla_metadata
             metadata.have_initialized = False
             metadata.tile_scheduler_metadata = None

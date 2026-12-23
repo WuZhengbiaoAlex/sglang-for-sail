@@ -2436,6 +2436,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
         )
 
+    def _effective_src_attn_tp(self) -> Tuple[int, int]:
+        """Return (effective_tp_size, local_tp_rank) matching bootstrap registration.
+
+        Under CP-TP group sharing, prefill registers (attn_cp_size, attn_cp_rank)
+        as its effective attention-TP width/rank while self.attn_tp_size is 1.
+        """
+        if get_parallel().enable_cp_tp_group_sharing:
+            return self.attn_cp_size, self.attn_cp_rank
+        return self.attn_tp_size, self.kv_args.engine_rank % self.attn_tp_size
+
     def _get_dsa_cache_transfer_skip_flags(
         self, info: Optional[KVArgsRegisterInfo]
     ) -> Tuple[bool, bool]:
@@ -2458,10 +2468,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if info is not None and self.attn_tp_size > info.dst_attn_tp_size:
-            sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
-                self.attn_tp_size // info.dst_attn_tp_size
-            )
+        src_attn_tp_size, local_tp_rank = self._effective_src_attn_tp()
+        if info is not None and src_attn_tp_size > info.dst_attn_tp_size:
+            sub_rank = local_tp_rank % (src_attn_tp_size // info.dst_attn_tp_size)
             if sub_rank != 0:
                 skip_kv = True
                 # Hybrid-MLA KV is replicated across these source ranks, but
@@ -2745,11 +2754,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             f"{layout_mismatches}"
                         )
                 if has_heterogeneous_attn_tp and is_replicated_state:
-                    local_tp_rank_in_group = (
-                        self.kv_args.engine_rank % self.attn_tp_size
+                    src_attn_tp_size, local_tp_rank_in_group = (
+                        self._effective_src_attn_tp()
                     )
                     if not should_send_replicated_state(
-                        src_attn_tp_size=self.attn_tp_size,
+                        src_attn_tp_size=src_attn_tp_size,
                         dst_attn_tp_size=(
                             target_rank_registration_info.dst_attn_tp_size
                         ),

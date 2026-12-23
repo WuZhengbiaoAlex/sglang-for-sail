@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _prepare_dflash_mamba_commit_kernel(
     prefix_lens,
     commit_lens,
@@ -13,7 +13,7 @@ def _prepare_dflash_mamba_commit_kernel(
     track_steps,
     prefix_stride: tl.constexpr,
     commit_stride: tl.constexpr,
-    batch_size: tl.constexpr,
+    batch_size,
     track_interval: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -51,7 +51,7 @@ def _prepare_dflash_mamba_commit(
             bs,
             track_interval,
             has_track,
-            triton.next_power_of_2(bs),
+            max(32, triton.next_power_of_2(bs)),
             num_warps=1,
         )
 

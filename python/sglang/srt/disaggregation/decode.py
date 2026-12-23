@@ -4215,10 +4215,7 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
-        defer_prealloc = (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        defer_prealloc = envs.SGLANG_OPT_DISAGG_DECODE_DEFER_PREALLOC.get()
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()

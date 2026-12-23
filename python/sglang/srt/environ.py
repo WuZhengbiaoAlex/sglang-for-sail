@@ -1928,6 +1928,14 @@ class Envs:
     )
     # PD decode optimizations follow the shared switch unless explicitly disabled.
     SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION = EnvBool(True)
+    # Defer disagg-decode preallocation until after run_batch() launches the
+    # decode step so CPU 64K allocation/D2H overlaps GPU execution.
+    SGLANG_OPT_DISAGG_DECODE_DEFER_PREALLOC = EnvBool(
+        lambda: (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+        )
+    )
     # Reuse the resolved CPU sequence lengths for FlashInfer draft planning,
     # avoiding a second blocking readback after generating the same indptr.
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)

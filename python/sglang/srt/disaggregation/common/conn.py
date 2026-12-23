@@ -1656,7 +1656,21 @@ class CommonKVManager(BaseKVManager):
                     f"decode={self.attn_tp_size}x{self.attn_dp_size}"
                 )
 
-        # None (draftless PP stage, state-only draft) skips the check.
+        # None (draftless PP stage, state-only draft) skips the hard mismatch check,
+        # but when PP=1 a decode server expecting draft KV paired with a draftless
+        # prefill server will silently receive unpopulated/recycled draft KV pages.
+        if (
+            info.spec_kv_layout is None
+            and self.spec_kv_layout is not None
+            and self.pp_size == 1
+        ):
+            logger.warning(
+                "Decode server expects speculative draft KV (spec_kv_layout=%s) "
+                "but prefill server has spec_kv_layout=None (no draft KV will be "
+                "transferred over PD; enable matching --speculative-algorithm on "
+                "prefill to avoid reading stale/uninitialized draft KV pages).",
+                self.spec_kv_layout,
+            )
         if (
             info.spec_kv_layout is not None
             and self.spec_kv_layout is not None

@@ -29,6 +29,7 @@ def _v2p_args(v2p: Optional[torch.Tensor], dummy: torch.Tensor):
     do_not_specialize=[
         "page_table_stride_0",
         "real_page_table_stride_0",
+        "bs",
         "max_len",
     ]
 )
@@ -52,7 +53,7 @@ def _fused_dsa_decode_metadata_kernel(
     page_table_stride_1: tl.constexpr,
     real_page_table_stride_0,
     real_page_table_stride_1: tl.constexpr,
-    bs: tl.constexpr,
+    bs,
     max_len,
     dsa_index_topk: tl.constexpr,
     physical_page_size: tl.constexpr,
@@ -199,7 +200,7 @@ def fused_dsa_decode_metadata(
 
     v2p, num_v_pages, has_v2p = _v2p_args(v2p, req_to_token)
 
-    block_bs = triton.next_power_of_2(bs)
+    block_bs = max(32, triton.next_power_of_2(bs))
     block_n = 128
     num_col_blocks = triton.cdiv(max_len, block_n)
     grid = (1 + bs * num_col_blocks,)
@@ -240,7 +241,9 @@ def fused_dsa_decode_metadata(
     do_not_specialize=[
         "page_table_stride_0",
         "real_page_table_stride_0",
+        "bs",
         "max_seqlen_k",
+        "max_splits",
     ]
 )
 def _fused_dsa_target_verify_metadata_kernel(
@@ -267,7 +270,7 @@ def _fused_dsa_target_verify_metadata_kernel(
     real_page_table_stride_1: tl.constexpr,
     paged_mqa_ctx_lens_stride_0: tl.constexpr,
     paged_mqa_ctx_lens_stride_1: tl.constexpr,
-    bs: tl.constexpr,
+    bs,
     max_seqlen_k,
     max_splits,
     dsa_index_topk: tl.constexpr,
@@ -282,7 +285,7 @@ def _fused_dsa_target_verify_metadata_kernel(
     BLOCK_N: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    expanded_size: tl.constexpr = bs * next_n
+    expanded_size = bs * next_n
 
     if pid == 0:
         offs_b = tl.arange(0, BLOCK_BS)
@@ -448,8 +451,8 @@ def fused_dsa_target_verify_metadata(
     v2p, num_v_pages, has_v2p = _v2p_args(v2p, req_to_token)
 
     expanded_size = bs * next_n
-    block_bs = triton.next_power_of_2(bs)
-    block_expanded = triton.next_power_of_2(expanded_size)
+    block_bs = max(32, triton.next_power_of_2(bs))
+    block_expanded = max(256, triton.next_power_of_2(expanded_size))
     block_n = 512
     # At least 16 programs per row; with few rows, spread about 8192 programs.
     max_splits = max(16, triton.cdiv(8192, expanded_size))
@@ -500,6 +503,7 @@ def fused_dsa_target_verify_metadata(
     do_not_specialize=[
         "page_table_stride_0",
         "real_page_table_stride_0",
+        "bs",
         "total_len",
         "max_seqlen_k",
     ]
@@ -527,7 +531,7 @@ def _fused_dsa_draft_extend_metadata_kernel(
     page_table_stride_1: tl.constexpr,
     real_page_table_stride_0,
     real_page_table_stride_1: tl.constexpr,
-    bs: tl.constexpr,
+    bs,
     total_len,
     max_seqlen_k,
     dsa_index_topk: tl.constexpr,
@@ -739,7 +743,7 @@ def fused_dsa_draft_extend_metadata(
         assert page_table_1.is_cuda
     v2p, num_v_pages, has_v2p = _v2p_args(v2p, req_to_token)
 
-    block_bs = triton.next_power_of_2(bs)
+    block_bs = max(32, triton.next_power_of_2(bs))
     block_expanded = triton.next_power_of_2(max_total_len)
     block_rows = triton.next_power_of_2(max_extend_len)
     block_n = 128

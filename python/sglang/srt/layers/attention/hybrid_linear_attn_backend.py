@@ -244,6 +244,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_conv_indices = None
         track_ssm_h_src = None
         track_chunk_idx = None
+        track_chunk_idx_cpu = None
         track_ssm_h_dst = None
         track_ssm_h_batch_src = None
         track_ssm_final_src = None
@@ -420,6 +421,7 @@ class MambaAttnBackendBase(AttentionBackend):
                         track_ssm_end_locs,
                         track_ssm_recompute_dst,
                     ) = self._init_track_ssm_indices(mamba_cache_indices, forward_batch)
+                    track_chunk_idx_cpu = getattr(self, "_last_track_chunk_idx_cpu", None)
         else:
             raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode=}")
 
@@ -443,6 +445,7 @@ class MambaAttnBackendBase(AttentionBackend):
             track_ssm_final_src=track_ssm_final_src,
             track_ssm_final_dst=track_ssm_final_dst,
             track_chunk_idx=track_chunk_idx,
+            track_chunk_idx_cpu=track_chunk_idx_cpu,
             track_ssm_seq_idx=track_ssm_seq_idx,
             track_ssm_end_locs=track_ssm_end_locs,
             track_ssm_recompute_dst=track_ssm_recompute_dst,
@@ -608,6 +611,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_chunk_idx[tracked_seqs] = (
             lens_masked[not_aligned] // state_chunk_size
         ).to(torch.int32)
+        self._last_track_chunk_idx_cpu = tuple(int(x) for x in track_chunk_idx.tolist())
 
         return (
             to_device(track_chunk_idx),
@@ -641,6 +645,7 @@ class MambaAttnBackendBase(AttentionBackend):
         h_rows = to_device(plan.h_rows)
         recompute_rows = to_device(plan.recompute_rows) if is_mamba2 else None
         destinations = forward_batch.mamba_track_indices
+        self._last_track_chunk_idx_cpu = tuple(int(x) for x in plan.chunk_indices)
         return (
             to_device(plan.chunk_indices, torch.int32),
             to_device(plan.h_src),

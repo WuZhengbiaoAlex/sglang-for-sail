@@ -1339,6 +1339,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ),
             track_state=h_track_buf,
             track_chunk_idx=(track_chunk_idx if h_track_buf is not None else None),
+            track_chunk_idx_cpu=(
+                self.forward_metadata.track_chunk_idx_cpu
+                if h_track_buf is not None
+                else None
+            ),
             state_checkpoint_cu_starts=self.forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=self.forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=(

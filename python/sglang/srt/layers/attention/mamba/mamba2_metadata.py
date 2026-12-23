@@ -80,6 +80,9 @@ class ForwardMetadata:
     track_ssm_final_src: Optional[torch.Tensor] = None
     track_ssm_final_dst: Optional[torch.Tensor] = None
     track_chunk_idx: Optional[torch.Tensor] = None
+    # Host copy of track_chunk_idx (per-row checkpoint chunk index, -1 if none)
+    # so SAIL PLA split-tracking avoids a per-layer GPU->CPU sync.
+    track_chunk_idx_cpu: Optional[tuple[int, ...]] = None
     # Batch rows of the chunk-unaligned tracked seqs; indexes the fp32
     # h_track_buf snapshot (KDA path) with plain integer indexing, so the
     # copy into the track slots does not nonzero()-sync the stream.

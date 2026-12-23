@@ -249,6 +249,16 @@ class DcpTopKMerge:
         ):
             print_info_once("DSA DCP top-k merge off: ranks span NVLink domains")
             return None
+        # merge_kernel launches grid=(rows,) with cross-rank P2P spin-polling
+        # (__launch_bounds__(32 * world, 3 if world == 8 else 1)). Cap max_rows
+        # to the resident CTA budget so every rank's CTAs are co-resident and
+        # cannot deadlock when bs * num_draft_tokens exceeds occupancy.
+        max_blocks_per_sm = 3 if world == 8 else 1
+        resident_cta_cap = (
+            torch.cuda.get_device_properties(group.device).multi_processor_count
+            * max_blocks_per_sm
+        )
+        max_rows = min(max_rows, resident_cta_cap)
         buffer = symm_mem.empty(
             dcp_topk_merge_buffer_numel(world, max_rows, topk, _DCP_MERGE_CAND_K),
             dtype=torch.int64,

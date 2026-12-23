@@ -174,11 +174,24 @@ def get_qsa_pending_state_indices(req: Req) -> np.ndarray:
 
 
 def should_bypass_dsa_cp_prefix_cache(*, is_dsa: bool = True) -> bool:
-    """Whether PD DSA prefill CP must bypass the legacy radix cache."""
+    """Whether PD DSA prefill CP must bypass the legacy radix cache.
+
+    CP-TP group sharing with interleave CP and replicated (non-sharded) KV
+    materializes identical full MLA KV and indexer K pools on every CP rank
+    while sharding recurrent heads over the CP group, matching ordinary TP
+    radix-cache semantics without CP-aware KV resharding.
+    """
+    parallel = get_parallel()
+    if (
+        parallel.enable_cp_tp_group_sharing
+        and parallel.cp_strategy == "interleave"
+        and not parallel.enable_kv_cache_sharding
+    ):
+        return False
     return (
         is_dsa
         and get_disagg().disaggregation_mode != "null"
-        and get_parallel().enable_prefill_cp
+        and parallel.enable_prefill_cp
     )
 
 
