@@ -49,22 +49,44 @@ def sail_kimi_presharded_shard_config_entries(model_config: Any) -> Dict[str, An
     return entries
 
 
+def _sail_is_kimi_dsa_packed_fp8_enabled(hf_config: Any = None) -> bool:
+    if not (
+        get_platform().is_sail
+        and envs.SGLANG_SAIL_KIMI_DSA_PACKED_PROJ.get()
+        and envs.SGLANG_SAIL_KIMI_DSA_PACKED_FP8.get()
+    ):
+        return False
+    if hf_config is None:
+        return True
+    from sglang.srt.configs.model_config import is_kimi_k3
+
+    return is_kimi_k3(hf_config)
+
+
 def sail_reject_kimi_w8a8_loader(model_config: Any, load_format: str) -> None:
-    if sail_is_kimi_w8a8_enabled(getattr(model_config, "hf_config", None)):
+    hf_config = getattr(model_config, "hf_config", None)
+    if sail_is_kimi_w8a8_enabled(hf_config) or _sail_is_kimi_dsa_packed_fp8_enabled(
+        hf_config
+    ):
         raise ValueError(
-            f"Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1) does not support "
+            f"Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1 / "
+            f"SGLANG_SAIL_KIMI_DSA_PACKED_FP8=1) does not support "
             f"load_format={load_format!r}: use default or presharded loading instead."
         )
 
 
 def sail_reject_kimi_w8a8_ipc(model_config: Any, *, where: str) -> None:
-    if sail_is_kimi_w8a8_enabled(getattr(model_config, "hf_config", None)):
+    hf_config = getattr(model_config, "hf_config", None)
+    if sail_is_kimi_w8a8_enabled(hf_config) or _sail_is_kimi_dsa_packed_fp8_enabled(
+        hf_config
+    ):
         from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError
 
         raise UnsupportedQuantForIPCError(
-            f"[weight_cache:{where}] Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1) "
-            "changes BF16 projections to channel-wise FP8 after loading. The IPC "
-            "client expects BF16 weights. Use --weight-cache-mode off with W8A8."
+            f"[weight_cache:{where}] Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1 / "
+            "SGLANG_SAIL_KIMI_DSA_PACKED_FP8=1) changes BF16 projections to channel-wise "
+            "FP8 after loading. The IPC client expects BF16 weights. Use "
+            "--weight-cache-mode off with W8A8."
         )
 
 

@@ -1267,12 +1267,22 @@ class ModelRunner:
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
                 m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
-                # The local q_b_proj rows are this rank's slice of the replica;
-                # alias them so the replica does not double the q_b_proj
-                # footprint.
-                rows = local.shape[0]
-                r = dcp_group.rank_in_group
-                qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
+                fp8_reclaimed = False
+                if m.has_q_b_proj:
+                    from sglang.srt.layers.attention.kimi_dsa_mega import (
+                        prepare_kimi_mega_q_b_proj_fp8,
+                    )
+
+                    fp8_reclaimed = prepare_kimi_mega_q_b_proj_fp8(
+                        m, drop_bf16_replica=True
+                    )
+                if not fp8_reclaimed:
+                    # The local q_b_proj rows are this rank's slice of the replica;
+                    # alias them so the replica does not double the q_b_proj
+                    # footprint.
+                    rows = local.shape[0]
+                    r = dcp_group.rank_in_group
+                    qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
             else:
