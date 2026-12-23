@@ -232,6 +232,10 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     return static_width
 
 
+def _skip_redundant_shard_refresh() -> bool:
+    return bool(_is_sail and envs.SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH.get())
+
+
 def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tensor:
     # Always normalize to (N_total, 1) layout, to avoid deadlock at deep_gemm.fp8_paged_mqa_logits
     if seqlens_32.dim() == 2:
@@ -2340,16 +2344,31 @@ class DeepseekSparseAttnBackend(
         # (needs page_size=1 loc translation), and spec decoding (MTP precompute
         # fast-path + target-verify/draft-extend still consume the wide table).
         # Computed once from stable config; the graph is captured once per process.
+        _allow_dflash_drop_wide = (
+            _is_sail
+            and envs.SGLANG_SAIL_DSA_PERSISTENT_METADATA.get()
+            and get_spec().speculative_algorithm == "DFLASH"
+        )
+        _sail_bf16_paged_v2 = (
+            _allow_dflash_drop_wide
+            and self.dsa_topk_backend.is_sgl_kernel()
+            and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+            and not envs.SGLANG_SAIL_BF16_INDEXER.get()
+            and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+        )
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
+            and (not self.speculative_num_draft_tokens or _allow_dflash_drop_wide)
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
+            and (
+                self.dsa_topk_backend.should_use_topk_v2()
+                or _sail_bf16_paged_v2
+            )
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
@@ -2938,8 +2957,14 @@ class DeepseekSparseAttnBackend(
                     bs,
                 )
 
-            self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
-            self._refresh_topk_v2_plan(metadata)
+            skip_full_refresh = (
+                metadata.indexer_request_shard is not None
+                and forward_mode.is_target_verify()
+                and _skip_redundant_shard_refresh()
+            )
+            if not skip_full_refresh:
+                self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
+                self._refresh_topk_v2_plan(metadata)
             # `copy_` preserves the buffer's data_ptr that the captured graph captured.
             if not target_verify_ctx_lens_written:
                 if metadata.paged_mqa_ctx_lens_2d is None:
@@ -3039,8 +3064,14 @@ class DeepseekSparseAttnBackend(
                     metadata.dsa_seqlens_expanded,
                     bs,
                 )
-            self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
-            self._refresh_topk_v2_plan(metadata)
+            skip_full_refresh = (
+                metadata.indexer_request_shard is not None
+                and forward_mode.is_target_verify()
+                and _skip_redundant_shard_refresh()
+            )
+            if not skip_full_refresh:
+                self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
+                self._refresh_topk_v2_plan(metadata)
             if metadata.paged_mqa_ctx_lens_2d is None:
                 object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
             else:

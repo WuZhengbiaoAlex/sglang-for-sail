@@ -137,14 +137,19 @@ class BaseLinearStateParams(ABC):
         conv_b = self.dtype.conv.itemsize
         fp32_b = 4
         if self.is_kda:
-            per_layer = (
-                hv * record_len * v_dim * conv_b  # rawv
-                + h_k * record_len * k_dim * conv_b  # rawk
-                + hv * record_len * fp32_b  # beta
-                + hv * record_len * k_dim * fp32_b  # vector g
-                + hv * record_len * v_dim * conv_b  # d
-                + h_k * record_len * k_dim * conv_b  # k
-            )
+            if sail_kda_replayssm_native_enabled(self):
+                per_layer = (
+                    3 * hv * record_len * v_dim * fp32_b  # correction, normkey, decay
+                )
+            else:
+                per_layer = (
+                    hv * record_len * v_dim * conv_b  # rawv
+                    + h_k * record_len * k_dim * conv_b  # rawk
+                    + hv * record_len * fp32_b  # beta
+                    + hv * record_len * k_dim * fp32_b  # vector g
+                    + hv * record_len * v_dim * conv_b  # d
+                    + h_k * record_len * k_dim * conv_b  # k
+                )
         else:
             per_layer = (
                 hv * record_len * v_dim * conv_b  # d
@@ -376,3 +381,21 @@ class KimiLinearCacheParams(BaseLinearStateParams):
     @property
     def is_kda(self) -> bool:
         return True
+
+
+def sail_kda_replayssm_native_enabled(cache_params: BaseLinearStateParams) -> bool:
+    """Whether SAIL KDA ReplaySSM uses the native FP32-record TC-WY path.
+
+    Restricted to SAIL + KDA + BF16 temporal state + opt-in
+    ``SGLANG_SAIL_KDA_VERIFY_TC_WY > 0`` so FP32 SSM keeps using
+    ``pla.decode.kda_mtp_sglang`` untouched and default ``TC_WY=0`` preserves
+    stock behavior.
+    """
+    from sglang.srt.utils.device import is_sail
+
+    return bool(
+        is_sail()
+        and cache_params.is_kda
+        and cache_params.dtype.temporal == torch.bfloat16
+        and envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get() > 0
+    )

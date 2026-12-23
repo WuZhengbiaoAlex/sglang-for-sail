@@ -329,6 +329,27 @@ class LayerNormGatedFunction(torch.autograd.Function):
     ):
         x_shape_og = x.shape
         g_shape_og = g.shape
+        if (
+            is_rms_norm
+            and residual is None
+            and bias is None
+            and not prenorm
+            and activation in ("silu", "swish", "sigmoid")
+        ):
+            from sglang.kernels.ops.attention.fla.rms_norm_gated_ppu import (
+                try_rms_norm_gated_ppu,
+            )
+
+            fast_y = try_rms_norm_gated_ppu(
+                x=x,
+                g=g,
+                weight=weight,
+                bias=bias,
+                eps=eps,
+                activation=activation,
+            )
+            if fast_y is not None:
+                return fast_y
         # reshape input data into 2D tensor
         x = x.reshape(-1, x.shape[-1])
         # A column slice of a fused projection can't be viewed as [rows, D];

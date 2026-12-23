@@ -735,6 +735,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Active SAIL K3.1 fused o_proj GEMM+RS call handle (set by model scope).
+        "k31_o_proj_rs_call": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,

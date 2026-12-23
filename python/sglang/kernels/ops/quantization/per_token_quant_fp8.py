@@ -21,7 +21,9 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
         raise RuntimeError(
             f"Unsupported dtype {dtype}. Supported: float16, bfloat16, float32"
         )
-    use_fast_math = is_sail_runtime() or current_arch().is_sm(9, 0)
+    # On SAIL we use exact 0-ULP FP64 reciprocal helpers in the 1-pass register
+    # kernels rather than --use_fast_math (avoids rcp.approx drift and spills).
+    use_fast_math = current_arch().is_sm(9, 0) and not is_sail_runtime()
     math_mode = "fast_math" if use_fast_math else "precise_math"
     cuda_cflags = ["--use_fast_math"] if use_fast_math else []
     include_paths = []
@@ -39,10 +41,24 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
         math_mode,
         *args,
         cuda_files=["gemm/per_token_quant_fp8.cuh"],
-        cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
+        cuda_wrappers=[
+            ("per_token_quant_fp8", f"per_token_quant_fp8<{args}>"),
+            (
+                "per_token_quant_fp8_interleave",
+                f"per_token_quant_fp8_interleave<{args}>",
+            ),
+            (
+                "per_token_quant_fp8_interleave_dual",
+                f"per_token_quant_fp8_interleave_dual<{args}>",
+            ),
+        ],
         extra_cuda_cflags=cuda_cflags,
         extra_include_paths=include_paths,
     )
+
+
+def _view_scale_2d(output_s: torch.Tensor) -> torch.Tensor:
+    return output_s.view(output_s.shape[0], 1) if output_s.ndim == 1 else output_s
 
 
 @register_custom_op(
@@ -56,4 +72,54 @@ def per_token_quant_fp8(
 ) -> None:
     """Dynamically quantize each row to FP8 E4M3."""
     module = _jit_per_token_quant_fp8_module(input.dtype)
-    module.per_token_quant_fp8(input, output_q, output_s.view(output_s.shape[0], 1))
+    module.per_token_quant_fp8(input, output_q, _view_scale_2d(output_s))
+
+
+@register_custom_op(
+    op_name="per_token_quant_fp8_interleave",
+    mutates_args=["output_q", "output_s"],
+)
+def per_token_quant_fp8_interleave(
+    input: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    cp_size: int,
+    rank_rows: int,
+    to_rank_major: bool,
+) -> None:
+    """Fused CP interleave_rows + dynamic per-token FP8 E4M3 quantization."""
+    module = _jit_per_token_quant_fp8_module(input.dtype)
+    module.per_token_quant_fp8_interleave(
+        input,
+        output_q,
+        _view_scale_2d(output_s),
+        int(cp_size),
+        int(rank_rows),
+        bool(to_rank_major),
+    )
+
+
+@register_custom_op(
+    op_name="per_token_quant_fp8_interleave_dual",
+    mutates_args=["output_q", "output_s", "output_raw"],
+)
+def per_token_quant_fp8_interleave_dual(
+    input: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    output_raw: torch.Tensor,
+    cp_size: int,
+    rank_rows: int,
+    to_rank_major: bool,
+) -> None:
+    """Fused CP interleave_rows writing both FP8 E4M3 (+scale) and raw BF16 in one HBM read."""
+    module = _jit_per_token_quant_fp8_module(input.dtype)
+    module.per_token_quant_fp8_interleave_dual(
+        input,
+        output_q,
+        _view_scale_2d(output_s),
+        output_raw,
+        int(cp_size),
+        int(rank_rows),
+        bool(to_rank_major),
+    )

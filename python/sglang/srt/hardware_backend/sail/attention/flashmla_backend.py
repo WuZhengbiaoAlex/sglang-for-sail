@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -12,6 +13,7 @@ from sglang.kernels.ops.attention.kv_indices import (
     get_num_page_per_block_flashmla,
 )
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention.flash_mla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+logger = logging.getLogger(__name__)
 
 
 class SailFlashMLABackend(FlashMLABackend):
@@ -80,6 +84,67 @@ class SailFlashMLABackend(FlashMLABackend):
             raise NotImplementedError(
                 "FP8 KV cache is not supported by FlashMLA on SAIL."
             )
+        self._direct_window_indices = bool(
+            self.is_dflash_mla_sliding_only
+            and envs.SGLANG_SAIL_DFLASH_DIRECT_WINDOW_INDICES.get()
+        )
+
+    def init_cuda_graph_state(
+        self,
+        max_bs: int,
+        max_num_tokens: int,
+        block_kv_indices: Optional[torch.Tensor] = None,
+    ):
+        if not self._direct_window_indices:
+            return super().init_cuda_graph_state(
+                max_bs, max_num_tokens, block_kv_indices=block_kv_indices
+            )
+
+        # _forward_ppu_dflash_sliding_window computes 1024-window sparse indices
+        # directly via mla_window_sparse_indices; avoid allocating the full
+        # (max_bs, max_context_len // PAGE_SIZE) cuda_graph_kv_indices table.
+        saved_kv_gb = (
+            max_bs * ((self.max_context_len + PAGE_SIZE) // PAGE_SIZE) * 4
+        ) / (1024**3)
+        if block_kv_indices is None:
+            self.cuda_graph_kv_indices = torch.ones(
+                (max_bs, 1),
+                dtype=torch.int32,
+                device=self.device,
+            )
+        else:
+            self.cuda_graph_kv_indices = block_kv_indices
+        self.cuda_graph_mla_metadata = None
+        self.cuda_graph_num_splits = None
+        self.cuda_graph_mla_metadata_view = None
+        self.cuda_graph_num_splits_view = None
+        if self.num_draft_tokens:
+            self.cuda_graph_draft_extend_seq_lens_k = torch.ones(
+                max_bs, dtype=torch.int32, device=self.device
+            )
+        self._verify_mask = None
+        logger.info(
+            "SailFlashMLABackend DFlash direct window indices enabled "
+            "(max_bs=%d, max_ctx=%d, saved_kv_indices=%.3f GiB)",
+            max_bs,
+            self.max_context_len,
+            saved_kv_gb,
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if self._direct_window_indices and (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            bs = forward_batch.batch_size
+            dummy_block_kv = torch.empty(
+                (bs, 1), dtype=torch.int32, device=self.device
+            )
+            self.forward_metadata = FlashMLADecodeMetadata(
+                None, None, dummy_block_kv
+            )
+            return
+        super().init_forward_metadata(forward_batch)
 
     def _forward_ppu_dflash_sliding_window(
         self, q, k, v, layer, forward_batch, save_kv_cache, q_rope, k_rope
