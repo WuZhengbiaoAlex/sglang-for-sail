@@ -19,11 +19,13 @@ import os
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import List, Optional, Tuple
+from typing import List, Optional
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.utils import get_device_sm
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
@@ -32,13 +34,10 @@ HAS_CUDA = torch.cuda.is_available()
 
 
 def _require_cuda() -> None:
-    if not HAS_CUDA:
-        try:
-            import pytest
+    if not (HAS_CUDA and get_device_sm() >= 89):
+        import pytest
 
-            pytest.skip("CUDA device required for GPU kernel tests")
-        except ImportError:
-            raise RuntimeError("CUDA device required for GPU kernel tests")
+        pytest.skip("SM89+ CUDA/PPU device required for GPU kernel tests")
 
 
 @contextmanager
@@ -59,7 +58,9 @@ def _temp_env(**kwargs):
                 os.environ[k] = v
 
 
-def _to_rank_major(x_logical: torch.Tensor, cp_size: int, rank_rows: int) -> torch.Tensor:
+def _to_rank_major(
+    x_logical: torch.Tensor, cp_size: int, rank_rows: int
+) -> torch.Tensor:
     """Reference logical [T, ...] -> flat rank-major [cp_size * rank_rows, ...]."""
     total_tokens = x_logical.shape[0]
     out = x_logical.new_zeros((cp_size * rank_rows, *x_logical.shape[1:]))
@@ -81,7 +82,9 @@ class _MockCPGroup:
     def is_symmetric_memory_enabled(self) -> bool:
         return False
 
-    def all_gather_into_tensor(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+    def all_gather_into_tensor(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> None:
         # Simulate gathering from all ranks when each rank's input is computed externally.
         # In single-process tests, caller passes pre-built per-rank tensors in _all_shards.
         stacked = torch.cat(self._all_shards, dim=0)
@@ -94,7 +97,9 @@ class _MockCPGroup:
 class _MockAllReduceGroup:
     """Simulates cp_group.all_reduce(SUM) across all ranks in-process."""
 
-    def __init__(self, rank: int, world_size: int, shared_inbox: List[Optional[torch.Tensor]]):
+    def __init__(
+        self, rank: int, world_size: int, shared_inbox: List[Optional[torch.Tensor]]
+    ):
         self.rank_in_group = rank
         self.world_size = world_size
         self._inbox = shared_inbox
@@ -168,90 +173,115 @@ def test_all_gather_fp8_rank_major():
         all_gather_fp8_rank_major,
         cp_rank_major_kda_enabled,
     )
+    from sglang.srt.utils.device import is_sail
 
     with _temp_env(SGLANG_SAIL_CP_RANK_MAJOR_KDA="1"):
-        assert cp_rank_major_kda_enabled()
+        assert cp_rank_major_kda_enabled() is is_sail()
     with _temp_env(SGLANG_SAIL_CP_RANK_MAJOR_KDA="0"):
         assert not cp_rank_major_kda_enabled()
 
     torch.manual_seed(42)
-    for total_tokens, cp_size, hidden_dim in [
-        (32768, 16, 7168),
-        (137, 16, 7168),
-        (64, 1, 7168),
-    ]:
-        base_len, extra = divmod(total_tokens, cp_size)
-        logical_lens = [base_len + int(r < extra) for r in range(cp_size)]
-        rank_rows = ((max(logical_lens) + cp_size - 1) // cp_size) * cp_size if cp_size > 1 else total_tokens
-        x_logical = torch.randn((total_tokens, hidden_dim), device="cuda", dtype=torch.bfloat16)
-
-        # Build local shards and expected reference via quant_fp8_pack_local + unpack_interleave_fp8
-        shards_bf16 = []
-        packed_shards = []
-        local_q_wires = []
-        local_scales = []
-        for r in range(cp_size):
-            raw_r = x_logical[r:total_tokens:cp_size].contiguous()
-            padded_r = x_logical.new_zeros((rank_rows, hidden_dim))
-            padded_r[: logical_lens[r]] = raw_r
-            shards_bf16.append(padded_r)
-            packed_shards.append(quant_fp8_pack_local(padded_r, logical_lens[r], rank_rows))
-            q_r, s_r = sglang_per_token_quant_fp8(padded_r)
-            local_q_wires.append(q_r.view(torch.bfloat16))
-            local_scales.append(s_r)
-
-        gathered_packed = torch.cat(packed_shards, dim=0)
-        ref_q_logical, ref_s_logical = unpack_interleave_fp8(
-            gathered_packed,
-            hidden_dim=hidden_dim,
-            cp_size=cp_size,
-            rank_rows=rank_rows,
-            total_tokens=total_tokens,
-        )
-
-        # Run all_gather_fp8_rank_major with a 2-call mock group (first AG: q_wire, second AG: scale)
-        class _TwoAGGroup:
-            def __init__(self):
-                self.world_size = cp_size
-                self.rank_in_group = 0
-                self._call = 0
-
-            def all_gather_into_tensor(self, out: torch.Tensor, inp: torch.Tensor) -> None:
-                if self._call == 0:
-                    assert inp.shape == local_q_wires[0].shape and inp.dtype == local_q_wires[0].dtype
-                    assert torch.equal(inp.view(torch.uint8), local_q_wires[0].view(torch.uint8)), (
-                        "rank-0 quantized wire payload diverged from reference"
-                    )
-                    out.copy_(torch.cat([inp] + local_q_wires[1:], dim=0))
-                else:
-                    assert inp.shape == local_scales[0].shape and inp.dtype == local_scales[0].dtype
-                    assert torch.equal(inp.view(torch.uint8), local_scales[0].view(torch.uint8)), (
-                        "rank-0 scale payload diverged from reference"
-                    )
-                    out.copy_(torch.cat([inp] + local_scales[1:], dim=0))
-                self._call += 1
-
-        with patch("sglang.srt.layers.cp.interleave.is_allocation_symmetric", return_value=False):
-            rm_q, rm_s = all_gather_fp8_rank_major(
-                shards_bf16[0],
-                _TwoAGGroup(),
-                local_logical_len=logical_lens[0],
-                physical_rank_len=rank_rows,
+    with _temp_env(SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG="1"):
+        for total_tokens, cp_size, hidden_dim in [
+            (32768, 16, 7168),
+            (137, 16, 7168),
+            (64, 1, 7168),
+        ]:
+            base_len, extra = divmod(total_tokens, cp_size)
+            logical_lens = [base_len + int(r < extra) for r in range(cp_size)]
+            rank_rows = (
+                ((max(logical_lens) + cp_size - 1) // cp_size) * cp_size
+                if cp_size > 1
+                else total_tokens
+            )
+            x_logical = torch.randn(
+                (total_tokens, hidden_dim), device="cuda", dtype=torch.bfloat16
             )
 
-        assert rm_q.is_contiguous() and rm_s.is_contiguous()
-        assert rm_q.shape == (cp_size * rank_rows, hidden_dim)
-        assert rm_s.shape == (cp_size * rank_rows, 1)
+            # Build local shards and expected reference via quant_fp8_pack_local + unpack_interleave_fp8
+            shards_bf16 = []
+            packed_shards = []
+            local_q_wires = []
+            local_scales = []
+            for r in range(cp_size):
+                raw_r = x_logical[r:total_tokens:cp_size].contiguous()
+                padded_r = x_logical.new_zeros((rank_rows, hidden_dim))
+                padded_r[: logical_lens[r]] = raw_r
+                shards_bf16.append(padded_r)
+                packed_shards.append(
+                    quant_fp8_pack_local(padded_r, logical_lens[r], rank_rows)
+                )
+                q_r, s_r = sglang_per_token_quant_fp8(padded_r)
+                local_q_wires.append(q_r.view(torch.bfloat16))
+                local_scales.append(s_r)
 
-        # Map every logical token into rank-major and verify 100% bit-exact match
-        idx = torch.arange(total_tokens, device="cuda", dtype=torch.long)
-        phys_idx = (idx % cp_size) * rank_rows + (idx // cp_size)
-        assert torch.equal(rm_q[phys_idx].view(torch.uint8), ref_q_logical.view(torch.uint8))
-        assert torch.equal(rm_s[phys_idx], ref_s_logical)
+            gathered_packed = torch.cat(packed_shards, dim=0)
+            ref_q_logical, ref_s_logical = unpack_interleave_fp8(
+                gathered_packed,
+                hidden_dim=hidden_dim,
+                cp_size=cp_size,
+                rank_rows=rank_rows,
+                total_tokens=total_tokens,
+            )
+
+            # Run all_gather_fp8_rank_major with a 2-call mock group (first AG: q_wire, second AG: scale)
+            class _TwoAGGroup:
+                def __init__(self):
+                    self.world_size = cp_size
+                    self.rank_in_group = 0
+                    self._call = 0
+
+                def all_gather_into_tensor(
+                    self, out: torch.Tensor, inp: torch.Tensor
+                ) -> None:
+                    if self._call == 0:
+                        assert (
+                            inp.shape == local_q_wires[0].shape
+                            and inp.dtype == local_q_wires[0].dtype
+                        )
+                        assert torch.equal(
+                            inp.view(torch.uint8), local_q_wires[0].view(torch.uint8)
+                        ), "rank-0 quantized wire payload diverged from reference"
+                        out.copy_(torch.cat([inp] + local_q_wires[1:], dim=0))
+                    else:
+                        assert (
+                            inp.shape == local_scales[0].shape
+                            and inp.dtype == local_scales[0].dtype
+                        )
+                        assert torch.equal(
+                            inp.view(torch.uint8), local_scales[0].view(torch.uint8)
+                        ), "rank-0 scale payload diverged from reference"
+                        out.copy_(torch.cat([inp] + local_scales[1:], dim=0))
+                    self._call += 1
+
+            with patch(
+                "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                return_value=False,
+            ):
+                rm_q, rm_s = all_gather_fp8_rank_major(
+                    shards_bf16[0],
+                    _TwoAGGroup(),
+                    local_logical_len=logical_lens[0],
+                    physical_rank_len=rank_rows,
+                )
+
+            assert rm_q.is_contiguous() and rm_s.is_contiguous()
+            assert rm_q.shape == (cp_size * rank_rows, hidden_dim)
+            assert rm_s.shape == (cp_size * rank_rows, 1)
+
+            # Map every logical token into rank-major and verify 100% bit-exact match
+            idx = torch.arange(total_tokens, device="cuda", dtype=torch.long)
+            phys_idx = (idx % cp_size) * rank_rows + (idx // cp_size)
+            assert torch.equal(
+                rm_q[phys_idx].view(torch.uint8), ref_q_logical.view(torch.uint8)
+            )
+            assert torch.equal(rm_s[phys_idx], ref_s_logical)
 
     # Empty edge case
     empty_x = torch.empty((0, 7168), device="cuda", dtype=torch.bfloat16)
-    eq, es = all_gather_fp8_rank_major(empty_x, _MockCPGroup(0, 16, []), local_logical_len=0, physical_rank_len=0)
+    eq, es = all_gather_fp8_rank_major(
+        empty_x, _MockCPGroup(0, 16, []), local_logical_len=0, physical_rank_len=0
+    )
     assert eq.shape == (0, 7168) and es.shape == (0, 1)
     print("[PASS] test_all_gather_fp8_rank_major")
 
@@ -270,14 +300,62 @@ def test_causal_conv1d_split_qkv_rank_major():
     torch.manual_seed(123)
     cases = [
         # (seq_lens, cp_size, q_dim, k_dim, v_dim, fused_extra, w_dtype, has_bias, b_dtype, has_init, silu)
-        ([32768], 16, 1536, 1536, 1536, 1664, torch.float32, True, torch.float32, True, "silu"),
+        (
+            [32768],
+            16,
+            1536,
+            1536,
+            1536,
+            1664,
+            torch.float32,
+            True,
+            torch.float32,
+            True,
+            "silu",
+        ),
         ([32768], 16, 768, 768, 768, 960, torch.bfloat16, False, None, False, "silu"),
-        ([1, 2, 3, 4, 17, 65, 257, 1024], 16, 768, 768, 768, 896, torch.float32, True, torch.bfloat16, True, "silu"),
+        (
+            [1, 2, 3, 4, 17, 65, 257, 1024],
+            16,
+            768,
+            768,
+            768,
+            896,
+            torch.float32,
+            True,
+            torch.bfloat16,
+            True,
+            "silu",
+        ),
         ([137], 16, 768, 768, 768, 896, torch.float32, True, torch.float32, True, None),
-        ([1, 2, 94], 3, 768, 768, 768, 896, torch.float32, True, torch.float32, True, "silu"),
+        (
+            [1, 2, 94],
+            3,
+            768,
+            768,
+            768,
+            896,
+            torch.float32,
+            True,
+            torch.float32,
+            True,
+            "silu",
+        ),
     ]
 
-    for seq_lens, cp_size, q_dim, k_dim, v_dim, fused_extra, w_dtype, has_bias, b_dtype, has_init, act in cases:
+    for (
+        seq_lens,
+        cp_size,
+        q_dim,
+        k_dim,
+        v_dim,
+        fused_extra,
+        w_dtype,
+        has_bias,
+        b_dtype,
+        has_init,
+        act,
+    ) in cases:
         total_tokens = sum(seq_lens)
         D = q_dim + k_dim + v_dim
         num_seqs = len(seq_lens)
@@ -286,7 +364,9 @@ def test_causal_conv1d_split_qkv_rank_major():
         if total_tokens % cp_size != 0:
             rank_rows = ((rank_rows + cp_size - 1) // cp_size) * cp_size
 
-        fused_logical = torch.randn((total_tokens, D + fused_extra), device="cuda", dtype=torch.bfloat16)
+        fused_logical = torch.randn(
+            (total_tokens, D + fused_extra), device="cuda", dtype=torch.bfloat16
+        )
         fused_rm = _to_rank_major(fused_logical, cp_size, rank_rows)
         x_logical = fused_logical[:, :D]
         x_rm = fused_rm[:, :D]
@@ -300,15 +380,31 @@ def test_causal_conv1d_split_qkv_rank_major():
         cs_rm = cs_init.clone()
 
         cache_indices = torch.arange(1, num_seqs + 1, device="cuda", dtype=torch.int32)
-        qsl = torch.tensor([0] + [sum(seq_lens[: i + 1]) for i in range(num_seqs)], device="cuda", dtype=torch.int32)
+        qsl = torch.tensor(
+            [0] + [sum(seq_lens[: i + 1]) for i in range(num_seqs)],
+            device="cuda",
+            dtype=torch.int32,
+        )
         init_mask = (
-            torch.tensor([(i % 2) == 0 for i in range(num_seqs)], device="cuda", dtype=torch.bool)
+            torch.tensor(
+                [(i % 2) == 0 for i in range(num_seqs)], device="cuda", dtype=torch.bool
+            )
             if has_init
             else None
         )
 
         assert causal_conv1d_split_qkv_ppu_covered(
-            x_rm, weight, bias, cs_rm, q_dim, k_dim, v_dim, cache_indices, qsl, activation=act, cp_rank_major_size=cp_size
+            x_rm,
+            weight,
+            bias,
+            cs_rm,
+            q_dim,
+            k_dim,
+            v_dim,
+            cache_indices,
+            qsl,
+            activation=act,
+            cp_rank_major_size=cp_size,
         )
 
         q_ref, k_ref, v_ref = causal_conv1d_split_qkv_ppu(
@@ -343,10 +439,18 @@ def test_causal_conv1d_split_qkv_rank_major():
             output_tokens=total_tokens,
         )
 
-        assert torch.equal(q_rm.view(torch.uint16), q_ref.view(torch.uint16)), f"q mismatch for {seq_lens}"
-        assert torch.equal(k_rm.view(torch.uint16), k_ref.view(torch.uint16)), f"k mismatch for {seq_lens}"
-        assert torch.equal(v_rm.view(torch.uint16), v_ref.view(torch.uint16)), f"v mismatch for {seq_lens}"
-        assert torch.equal(cs_rm.view(torch.uint16), cs_ref.view(torch.uint16)), f"conv_states mismatch for {seq_lens}"
+        assert torch.equal(q_rm.view(torch.uint16), q_ref.view(torch.uint16)), (
+            f"q mismatch for {seq_lens}"
+        )
+        assert torch.equal(k_rm.view(torch.uint16), k_ref.view(torch.uint16)), (
+            f"k mismatch for {seq_lens}"
+        )
+        assert torch.equal(v_rm.view(torch.uint16), v_ref.view(torch.uint16)), (
+            f"v mismatch for {seq_lens}"
+        )
+        assert torch.equal(cs_rm.view(torch.uint16), cs_ref.view(torch.uint16)), (
+            f"conv_states mismatch for {seq_lens}"
+        )
 
         # Verify packed_qkv=True returns strided views of a single [T, D] buffer
         # and produces bit-identical Q/K/V and conv_states.
@@ -368,18 +472,34 @@ def test_causal_conv1d_split_qkv_rank_major():
             output_tokens=total_tokens,
             packed_qkv=True,
         )
-        assert q_pk.stride() == (D, 1) and k_pk.stride() == (D, 1) and v_pk.stride() == (D, 1)
-        assert torch.equal(q_pk.contiguous().view(torch.uint16), q_ref.view(torch.uint16)), f"packed q mismatch for {seq_lens}"
-        assert torch.equal(k_pk.contiguous().view(torch.uint16), k_ref.view(torch.uint16)), f"packed k mismatch for {seq_lens}"
-        assert torch.equal(v_pk.contiguous().view(torch.uint16), v_ref.view(torch.uint16)), f"packed v mismatch for {seq_lens}"
-        assert torch.equal(cs_packed.view(torch.uint16), cs_ref.view(torch.uint16)), f"packed conv_states mismatch for {seq_lens}"
+        assert (
+            q_pk.stride() == (D, 1)
+            and k_pk.stride() == (D, 1)
+            and v_pk.stride() == (D, 1)
+        )
+        assert torch.equal(
+            q_pk.contiguous().view(torch.uint16), q_ref.view(torch.uint16)
+        ), f"packed q mismatch for {seq_lens}"
+        assert torch.equal(
+            k_pk.contiguous().view(torch.uint16), k_ref.view(torch.uint16)
+        ), f"packed k mismatch for {seq_lens}"
+        assert torch.equal(
+            v_pk.contiguous().view(torch.uint16), v_ref.view(torch.uint16)
+        ), f"packed v mismatch for {seq_lens}"
+        assert torch.equal(cs_packed.view(torch.uint16), cs_ref.view(torch.uint16)), (
+            f"packed conv_states mismatch for {seq_lens}"
+        )
 
         # Also cross-check against PyTorch FP32 reference for small cases
         if total_tokens <= 2048 and num_seqs == 1 and act == "silu":
             x_f = x_logical.float()
             w_f = weight.float()
             ref_y = torch.zeros_like(x_f)
-            init_cs = cs_init[cache_indices[0]].float() if (has_init and init_mask[0]) else torch.zeros((3, D), device="cuda", dtype=torch.float32)
+            init_cs = (
+                cs_init[cache_indices[0]].float()
+                if (has_init and init_mask[0])
+                else torch.zeros((3, D), device="cuda", dtype=torch.float32)
+            )
             padded_in = torch.cat([init_cs, x_f], dim=0)
             for tap in range(4):
                 ref_y = ref_y + padded_in[tap : tap + total_tokens] * w_f[:, tap]
@@ -392,9 +512,18 @@ def test_causal_conv1d_split_qkv_rank_major():
 
         # Verify track_conv_indices remapping bit-exactness
         if total_tokens >= 3:
-            track_idx = torch.tensor([[0, 1, 2], [total_tokens - 3, total_tokens - 2, total_tokens - 1]], device="cuda", dtype=torch.long)
-            mapped_idx = map_logical_to_rank_major_indices(track_idx, cp_size, rank_rows)
-            assert torch.equal(x_rm[mapped_idx].view(torch.uint16), x_logical[track_idx].view(torch.uint16))
+            track_idx = torch.tensor(
+                [[0, 1, 2], [total_tokens - 3, total_tokens - 2, total_tokens - 1]],
+                device="cuda",
+                dtype=torch.long,
+            )
+            mapped_idx = map_logical_to_rank_major_indices(
+                track_idx, cp_size, rank_rows
+            )
+            assert torch.equal(
+                x_rm[mapped_idx].view(torch.uint16),
+                x_logical[track_idx].view(torch.uint16),
+            )
 
     print("[PASS] test_causal_conv1d_split_qkv_rank_major")
 
@@ -421,16 +550,24 @@ def test_interleave_fa_beta_ppu():
         if total_tokens % cp_size != 0:
             rank_rows = ((rank_rows + cp_size - 1) // cp_size) * cp_size
         width = ((prefix_cols + fa_dim + beta_dim + 63) // 64) * 64
-        fused_logical = torch.randn((total_tokens, width), device="cuda", dtype=torch.bfloat16)
+        fused_logical = torch.randn(
+            (total_tokens, width), device="cuda", dtype=torch.bfloat16
+        )
         fused_rm = _to_rank_major(fused_logical, cp_size, rank_rows)
 
         fa_rm = fused_rm[:, prefix_cols : prefix_cols + fa_dim]
         beta_rm = fused_rm[:, prefix_cols + fa_dim : prefix_cols + fa_dim + beta_dim]
         fa_ref = fused_logical[:, prefix_cols : prefix_cols + fa_dim].contiguous()
-        beta_ref = fused_logical[:, prefix_cols + fa_dim : prefix_cols + fa_dim + beta_dim].contiguous()
+        beta_ref = fused_logical[
+            :, prefix_cols + fa_dim : prefix_cols + fa_dim + beta_dim
+        ].contiguous()
 
-        assert interleave_fa_beta_ppu_covered(fa_rm, beta_rm, cp_size, rank_rows, total_tokens)
-        fa_out, beta_out = interleave_fa_beta_ppu(fa_rm, beta_rm, cp_size, rank_rows, total_tokens)
+        assert interleave_fa_beta_ppu_covered(
+            fa_rm, beta_rm, cp_size, rank_rows, total_tokens
+        )
+        fa_out, beta_out = interleave_fa_beta_ppu(
+            fa_rm, beta_rm, cp_size, rank_rows, total_tokens
+        )
 
         assert fa_out.is_contiguous() and beta_out.is_contiguous()
         assert torch.equal(fa_out.view(torch.uint16), fa_ref.view(torch.uint16))
@@ -466,14 +603,20 @@ def test_kda_gate_norm_interleave_fp8_g_rank_major():
             rank_rows = ((rank_rows + cp_size - 1) // cp_size) * cp_size
         gathered_rows = cp_size * rank_rows
 
-        x_logical = torch.randn((total_tokens, num_heads, 128), device="cuda", dtype=torch.bfloat16)
+        x_logical = torch.randn(
+            (total_tokens, num_heads, 128), device="cuda", dtype=torch.bfloat16
+        )
         # Simulate g sliced from a wider fused GEMM output (strided rows)
         g_dim = num_heads * 128
         fused_width = g_dim * 4 + 256
-        fused_logical = torch.randn((total_tokens, fused_width), device="cuda", dtype=torch.bfloat16)
+        fused_logical = torch.randn(
+            (total_tokens, fused_width), device="cuda", dtype=torch.bfloat16
+        )
         fused_rm = _to_rank_major(fused_logical, cp_size, rank_rows)
 
-        g_logical = fused_logical[:, 3 * g_dim : 4 * g_dim].unflatten(-1, (num_heads, 128))
+        g_logical = fused_logical[:, 3 * g_dim : 4 * g_dim].unflatten(
+            -1, (num_heads, 128)
+        )
         g_rm = fused_rm[:, 3 * g_dim : 4 * g_dim].unflatten(-1, (num_heads, 128))
         weight = torch.randn((128,), device="cuda", dtype=w_dtype)
 
@@ -524,11 +667,25 @@ def test_kda_gate_norm_interleave_fp8_g_rank_major():
 # ---------------------------------------------------------------------------
 def test_flashkda_raw_beta():
     _require_cuda()
-    try:
-        import flash_kda  # noqa: F401
-    except ImportError:
-        print("[SKIP] test_flashkda_raw_beta (flash_kda not installed)")
-        return
+    has_backend = False
+    if is_sail():
+        try:
+            from pla.prefill.flashkdapro import flashkda_fwd  # noqa: F401
+
+            has_backend = True
+        except ImportError:
+            pass
+    if not has_backend:
+        try:
+            import flash_kda  # noqa: F401
+
+            has_backend = True
+        except ImportError:
+            pass
+    if not has_backend:
+        import pytest
+
+        pytest.skip("flash_kda / pla.prefill.flashkdapro not installed")
 
     from sglang.srt.layers.attention.linear.kernels.kda_flashkda import FlashKDAKernel
 
@@ -541,7 +698,9 @@ def test_flashkda_raw_beta():
     k = torch.randn((1, T, H, D), device="cuda", dtype=torch.bfloat16) * 0.2
     v = torch.randn((1, T, H, D), device="cuda", dtype=torch.bfloat16) * 0.2
     g = torch.randn((1, T, H, D), device="cuda", dtype=torch.bfloat16) * 0.2
-    beta_raw = torch.randn((1, T, H), device="cuda", dtype=torch.bfloat16).clamp(-4.0, 4.0)
+    beta_raw = torch.randn((1, T, H), device="cuda", dtype=torch.bfloat16).clamp(
+        -4.0, 4.0
+    )
     beta_sig = beta_raw.float().sigmoid()
 
     A_log = torch.randn((1, 1, H, 1), device="cuda", dtype=torch.float32) * 0.5
@@ -553,7 +712,11 @@ def test_flashkda_raw_beta():
     ssm_sig = torch.zeros((2, H, D, D), device="cuda", dtype=torch.float32)
 
     out_raw = kernel._flashkda_extend(
-        q, k, v, g, beta_raw,
+        q,
+        k,
+        v,
+        g,
+        beta_raw,
         ssm_states=ssm_raw,
         cache_indices=cache_indices,
         query_start_loc=qsl,
@@ -563,7 +726,11 @@ def test_flashkda_raw_beta():
         beta_is_raw=True,
     )
     out_sig = kernel._flashkda_extend(
-        q, k, v, g, beta_sig,
+        q,
+        k,
+        v,
+        g,
+        beta_sig,
         ssm_states=ssm_sig,
         cache_indices=cache_indices,
         query_start_loc=qsl,
@@ -575,9 +742,15 @@ def test_flashkda_raw_beta():
 
     max_out_diff = (out_raw.float() - out_sig.float()).abs().max().item()
     max_ssm_diff = (ssm_raw - ssm_sig).abs().max().item()
-    assert max_out_diff < 1e-2, f"raw vs sigmoid->logit output diff too large: {max_out_diff}"
-    assert max_ssm_diff < 1e-2, f"raw vs sigmoid->logit ssm diff too large: {max_ssm_diff}"
-    print(f"[PASS] test_flashkda_raw_beta (max_out_diff={max_out_diff:.6f}, max_ssm_diff={max_ssm_diff:.6f})")
+    assert max_out_diff < 1e-2, (
+        f"raw vs sigmoid->logit output diff too large: {max_out_diff}"
+    )
+    assert max_ssm_diff < 1e-2, (
+        f"raw vs sigmoid->logit ssm diff too large: {max_ssm_diff}"
+    )
+    print(
+        f"[PASS] test_flashkda_raw_beta (max_out_diff={max_out_diff:.6f}, max_ssm_diff={max_ssm_diff:.6f})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -629,13 +802,22 @@ def test_situ_and_mul_quant_fp8_ppu():
 
         assert situ_and_mul_quant_fp8_ppu_covered(x, beta, linear_beta)
         got_q, got_s = situ_and_mul_quant_fp8_ppu(x, beta=beta, linear_beta=linear_beta)
-        assert got_q.shape == (M, I) and got_q.dtype == torch.float8_e4m3fn and got_q.is_contiguous()
-        assert got_s.shape == (M, 1) and got_s.dtype == torch.float32 and got_s.is_contiguous()
+        assert (
+            got_q.shape == (M, I)
+            and got_q.dtype == torch.float8_e4m3fn
+            and got_q.is_contiguous()
+        )
+        assert (
+            got_s.shape == (M, 1)
+            and got_s.dtype == torch.float32
+            and got_s.is_contiguous()
+        )
         if M == 0:
             continue
 
         ref_act = situ_and_mul(x, None, beta, linear_beta)
-        ref_q, ref_s = sglang_per_token_quant_fp8(ref_act.contiguous())
+        with _temp_env(SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG="1"):
+            ref_q, ref_s = sglang_per_token_quant_fp8(ref_act.contiguous())
 
         assert not torch.isnan(got_s).any() and not torch.isinf(got_s).any()
         assert not torch.isnan(got_q.float()).any()
@@ -649,7 +831,9 @@ def test_situ_and_mul_quant_fp8_ppu():
         deq_diff = (deq_got - deq_ref).abs().max().item()
         bit_exact_s = torch.equal(got_s, ref_s)
         bit_exact_q = torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
-        assert scale_diff == 0.0 or scale_diff < 1e-5, f"M={M}, I={I}: scale_diff={scale_diff}"
+        assert scale_diff == 0.0 or scale_diff < 1e-5, (
+            f"M={M}, I={I}: scale_diff={scale_diff}"
+        )
         assert deq_diff == 0.0 or deq_diff < 1e-2, f"M={M}, I={I}: deq_diff={deq_diff}"
         if M == 2048 and I == 6144:
             print(
@@ -685,7 +869,7 @@ def test_cp_gather_last_tokens():
     device = "cuda" if HAS_CUDA else "cpu"
 
     with _temp_env(SGLANG_SAIL_CP_GATHER_LAST_TOKENS="1"):
-        assert cp_gather_last_tokens_enabled()
+        assert cp_gather_last_tokens_enabled() is is_sail()
     with _temp_env(SGLANG_SAIL_CP_GATHER_LAST_TOKENS="0"):
         assert not cp_gather_last_tokens_enabled()
 
@@ -753,12 +937,16 @@ def test_cp_gather_last_tokens():
     torch.manual_seed(999)
     H = 256
     test_batches = [
-        ([32768], 16, 0),          # bs=1, divisible
-        ([35], 4, 0),              # bs=1, odd non-divisible
-        ([17], 16, 0),             # bs=1, prime > cp_size
-        ([1, 2, 3, 17, 100], 4, 0),  # bs=5, multi-request, same rank owns 3 rows, rank 3 owns 0
-        ([16] * 16, 16, 0),        # bs=16, every rank owns 1 row
-        ([5, 11, 20], 16, 12),     # bs=3 with tail pad_extra_tokens
+        ([32768], 16, 0),  # bs=1, divisible
+        ([35], 4, 0),  # bs=1, odd non-divisible
+        ([17], 16, 0),  # bs=1, prime > cp_size
+        (
+            [1, 2, 3, 17, 100],
+            4,
+            0,
+        ),  # bs=5, multi-request, same rank owns 3 rows, rank 3 owns 0
+        ([16] * 16, 16, 0),  # bs=16, every rank owns 1 row
+        ([5, 11, 20], 16, 12),  # bs=3 with tail pad_extra_tokens
     ]
     for extend_lens, cp_size, pad_extra in test_batches:
         fb = _make_batch(extend_lens, cp_size, pad_extra_tokens=pad_extra)
@@ -784,7 +972,9 @@ def test_cp_gather_last_tokens():
 
         # Run cp_gather_last_tokens on every rank and simulate AllReduce(SUM)
         inbox: List[Optional[torch.Tensor]] = [None] * cp_size
-        with patch("sglang.srt.layers.cp.utils.is_allocation_symmetric", return_value=False):
+        with patch(
+            "sglang.srt.layers.cp.utils.is_allocation_symmetric", return_value=False
+        ):
             for r in range(cp_size):
                 grp = _MockAllReduceGroup(r, cp_size, inbox)
                 cp_gather_last_tokens(
@@ -792,9 +982,9 @@ def test_cp_gather_last_tokens():
                 )
         reduced = torch.stack(inbox, dim=0).sum(dim=0)
         assert reduced.shape == (len(extend_lens), H)
-        assert torch.equal(reduced.view(torch.uint16), expected_last.view(torch.uint16)), (
-            f"Mismatch for extend_lens={extend_lens}, cp_size={cp_size}"
-        )
+        assert torch.equal(
+            reduced.view(torch.uint16), expected_last.view(torch.uint16)
+        ), f"Mismatch for extend_lens={extend_lens}, cp_size={cp_size}"
 
         # Also test cp_gather_after_forward(last_tokens_only=True, compact=False/True) + tuple (x, None)
         class _ImmediateReduceGroup:
@@ -810,13 +1000,19 @@ def test_cp_gather_last_tokens():
             _temp_env(SGLANG_SAIL_CP_GATHER_LAST_TOKENS="1"),
             patch("sglang.srt.layers.cp.utils.is_sail", return_value=True),
             patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=True),
-            patch("sglang.srt.layers.cp.utils.get_parallel", return_value=fake_parallel),
-            patch("sglang.srt.layers.cp.utils.is_allocation_symmetric", return_value=False),
+            patch(
+                "sglang.srt.layers.cp.utils.get_parallel", return_value=fake_parallel
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.is_allocation_symmetric", return_value=False
+            ),
         ):
             compact_out = cp_gather_after_forward(
                 (shards[0], None), fb, last_tokens_only=True, compact=True
             )
-            assert torch.equal(compact_out.view(torch.uint16), expected_last.view(torch.uint16))
+            assert torch.equal(
+                compact_out.view(torch.uint16), expected_last.view(torch.uint16)
+            )
 
             dropin_out = cp_gather_after_forward(
                 shards[0], fb, last_tokens_only=True, compact=False
@@ -824,7 +1020,8 @@ def test_cp_gather_last_tokens():
             assert dropin_out.shape == (total_tokens, H)
             last_idx_t = torch.tensor(last_indices, dtype=torch.long, device=device)
             assert torch.equal(
-                dropin_out[last_idx_t].view(torch.uint16), expected_last.view(torch.uint16)
+                dropin_out[last_idx_t].view(torch.uint16),
+                expected_last.view(torch.uint16),
             )
 
     print("[PASS] test_cp_gather_last_tokens")
@@ -898,13 +1095,23 @@ def run_benchmarks():
 
     # Baseline components
     t_pack = _bench_us(lambda: quant_fp8_pack_local(local_x, rank_rows, rank_rows))
-    t_unpack = _bench_us(lambda: unpack_interleave_fp8(gathered_packed, K, cp_size, rank_rows, T))
+    t_unpack = _bench_us(
+        lambda: unpack_interleave_fp8(gathered_packed, K, cp_size, rank_rows, T)
+    )
     t_conv_old = _bench_us(
         lambda: causal_conv1d_split_qkv_ppu(
-            mixed_qkv, conv_w, None, conv_states,
-            q_dim=q_dim, k_dim=k_dim, v_dim=v_dim,
-            has_initial_state=has_init, cache_indices=cache_indices,
-            query_start_loc=qsl, seq_lens_cpu=[T], cp_rank_major_size=0,
+            mixed_qkv,
+            conv_w,
+            None,
+            conv_states,
+            q_dim=q_dim,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            has_initial_state=has_init,
+            cache_indices=cache_indices,
+            query_start_loc=qsl,
+            seq_lens_cpu=[T],
+            cp_rank_major_size=0,
         )
     )
     t_gn_old = _bench_us(
@@ -913,17 +1120,27 @@ def run_benchmarks():
         )
     )
     t_beta_roundtrip = _bench_us(
-        lambda: torch.logit(beta_contig.float().sigmoid().clamp_(1e-7, 1.0 - 1e-7)).to(torch.bfloat16)
+        lambda: torch.logit(beta_contig.float().sigmoid().clamp_(1e-7, 1.0 - 1e-7)).to(
+            torch.bfloat16
+        )
     )
 
     # New zero-unpack rank-major components
     t_quant_local = _bench_us(lambda: sglang_per_token_quant_fp8(local_x))
     t_conv_rm = _bench_us(
         lambda: causal_conv1d_split_qkv_ppu(
-            mixed_qkv, conv_w, None, conv_states,
-            q_dim=q_dim, k_dim=k_dim, v_dim=v_dim,
-            has_initial_state=has_init, cache_indices=cache_indices,
-            query_start_loc=qsl, seq_lens_cpu=[T], cp_rank_major_size=cp_size,
+            mixed_qkv,
+            conv_w,
+            None,
+            conv_states,
+            q_dim=q_dim,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            has_initial_state=has_init,
+            cache_indices=cache_indices,
+            query_start_loc=qsl,
+            seq_lens_cpu=[T],
+            cp_rank_major_size=cp_size,
         )
     )
     t_interleave_fab = _bench_us(
@@ -942,35 +1159,79 @@ def run_benchmarks():
     cs12 = torch.zeros((4, 3, D_12), device="cuda", dtype=torch.bfloat16)
     t_conv12_old = _bench_us(
         lambda: causal_conv1d_split_qkv_ppu(
-            fused12[:, :D_12], w12, None, cs12,
-            q_dim=1536, k_dim=1536, v_dim=1536,
-            has_initial_state=has_init, cache_indices=cache_indices,
-            query_start_loc=qsl, seq_lens_cpu=[T], cp_rank_major_size=0,
+            fused12[:, :D_12],
+            w12,
+            None,
+            cs12,
+            q_dim=1536,
+            k_dim=1536,
+            v_dim=1536,
+            has_initial_state=has_init,
+            cache_indices=cache_indices,
+            query_start_loc=qsl,
+            seq_lens_cpu=[T],
+            cp_rank_major_size=0,
         )
     )
     t_conv12_rm = _bench_us(
         lambda: causal_conv1d_split_qkv_ppu(
-            fused12[:, :D_12], w12, None, cs12,
-            q_dim=1536, k_dim=1536, v_dim=1536,
-            has_initial_state=has_init, cache_indices=cache_indices,
-            query_start_loc=qsl, seq_lens_cpu=[T], cp_rank_major_size=cp_size,
+            fused12[:, :D_12],
+            w12,
+            None,
+            cs12,
+            q_dim=1536,
+            k_dim=1536,
+            v_dim=1536,
+            has_initial_state=has_init,
+            cache_indices=cache_indices,
+            query_start_loc=qsl,
+            seq_lens_cpu=[T],
+            cp_rank_major_size=cp_size,
         )
     )
 
     old_layer_us = t_pack + t_unpack + t_conv_old + t_gn_old + t_beta_roundtrip
     new_layer_us = t_quant_local + t_conv_rm + t_interleave_fab + t_gn_rm
-    print(f"  quant_fp8_pack_local [2048x7168]       : {t_pack:7.1f} us  -> sglang_per_token_quant_fp8: {t_quant_local:7.1f} us")
-    print(f"  unpack_interleave_fp8 [32768x7168]     : {t_unpack:7.1f} us  -> ELIMINATED (0.0 us)")
-    print(f"  interleave_fa_beta [32768x(128+6)]     :     0.0 us  -> {t_interleave_fab:7.1f} us")
-    print(f"  conv1d_split_qkv H=6 (D=2304)          : {t_conv_old:7.1f} us  -> rank_major: {t_conv_rm:7.1f} us")
-    print(f"  conv1d_split_qkv H=12 (D=4608)         : {t_conv12_old:7.1f} us  -> rank_major: {t_conv12_rm:7.1f} us")
-    print(f"  kda_gate_norm_interleave_fp8 H=6       : {t_gn_old:7.1f} us  -> g_rank_major: {t_gn_rm:7.1f} us")
-    print(f"  beta sigmoid->clamp->logit->bf16       : {t_beta_roundtrip:7.1f} us  -> raw_beta: 0.0 us")
-    print(f"  Per-KDA-layer subtotal (H=6)           : {old_layer_us:7.1f} us  -> {new_layer_us:7.1f} us (save {old_layer_us - new_layer_us:.1f} us/layer)")
-    print(f"  Projected 69 KDA + 1 L0 MLP delta      : {(old_layer_us - new_layer_us)*69/1000.0 + (t_pack + t_unpack - t_quant_local)/1000.0:.2f} ms saved")
+    print(
+        f"  quant_fp8_pack_local [2048x7168]       : {t_pack:7.1f} us  -> sglang_per_token_quant_fp8: {t_quant_local:7.1f} us"
+    )
+    print(
+        f"  unpack_interleave_fp8 [32768x7168]     : {t_unpack:7.1f} us  -> ELIMINATED (0.0 us)"
+    )
+    print(
+        f"  interleave_fa_beta [32768x(128+6)]     :     0.0 us  -> {t_interleave_fab:7.1f} us"
+    )
+    print(
+        f"  conv1d_split_qkv H=6 (D=2304)          : {t_conv_old:7.1f} us  -> rank_major: {t_conv_rm:7.1f} us"
+    )
+    print(
+        f"  conv1d_split_qkv H=12 (D=4608)         : {t_conv12_old:7.1f} us  -> rank_major: {t_conv12_rm:7.1f} us"
+    )
+    print(
+        f"  kda_gate_norm_interleave_fp8 H=6       : {t_gn_old:7.1f} us  -> g_rank_major: {t_gn_rm:7.1f} us"
+    )
+    print(
+        f"  beta sigmoid->clamp->logit->bf16       : {t_beta_roundtrip:7.1f} us  -> raw_beta: 0.0 us"
+    )
+    print(
+        f"  Per-KDA-layer subtotal (H=6)           : {old_layer_us:7.1f} us  -> {new_layer_us:7.1f} us (save {old_layer_us - new_layer_us:.1f} us/layer)"
+    )
+    print(
+        f"  Projected 69 KDA + 1 L0 MLP delta      : {(old_layer_us - new_layer_us) * 69 / 1000.0 + (t_pack + t_unpack - t_quant_local) / 1000.0:.2f} ms saved"
+    )
 
-    print("\n================ BENCHMARK: RANK 2 (situ_and_mul_quant_fp8_ppu) ================")
-    for M, I in [(1, 6144), (55, 6144), (440, 6144), (2048, 6144), (32768, 6144), (32768, 1152), (32768, 1536)]:
+    print(
+        "\n================ BENCHMARK: RANK 2 (situ_and_mul_quant_fp8_ppu) ================"
+    )
+    for M, I in [
+        (1, 6144),
+        (55, 6144),
+        (440, 6144),
+        (2048, 6144),
+        (32768, 6144),
+        (32768, 1152),
+        (32768, 1536),
+    ]:
         x = torch.randn((M, 2 * I), device="cuda", dtype=torch.bfloat16)
 
         def _unfused():
@@ -982,10 +1243,14 @@ def run_benchmarks():
         speedup = t_unfused / max(t_fused, 1e-6)
         extra = ""
         if M == 2048 and I == 6144:
-            extra = f" | 92x: {t_unfused*92/1000:.2f} ms -> {t_fused*92/1000:.2f} ms (save {(t_unfused-t_fused)*92/1000:.2f} ms)"
-        print(f"  [M={M:5d}, 2I={2*I:5d} -> I={I:4d}] unfused={t_unfused:7.1f} us | fused={t_fused:7.1f} us | {speedup:.2f}x{extra}")
+            extra = f" | 92x: {t_unfused * 92 / 1000:.2f} ms -> {t_fused * 92 / 1000:.2f} ms (save {(t_unfused - t_fused) * 92 / 1000:.2f} ms)"
+        print(
+            f"  [M={M:5d}, 2I={2 * I:5d} -> I={I:4d}] unfused={t_unfused:7.1f} us | fused={t_fused:7.1f} us | {speedup:.2f}x{extra}"
+        )
 
-    print("\n================ BENCHMARK: RANK 6 (cp_gather_last_tokens local compute) ================")
+    print(
+        "\n================ BENCHMARK: RANK 6 (cp_gather_last_tokens local compute) ================"
+    )
     gathered_full = torch.randn((T, K), device="cuda", dtype=torch.bfloat16)
     shard_local = torch.randn((rank_rows, K), device="cuda", dtype=torch.bfloat16)
     t_interleave_full = _bench_us(lambda: interleave_rows(gathered_full, cp_size, T))
@@ -998,13 +1263,19 @@ def run_benchmarks():
         return full
 
     t_last_local = _bench_us(_last_tok_dropin)
-    print(f"  Full interleave_rows [32768x7168] (excl. 470MB AG): {t_interleave_full:7.1f} us")
-    print(f"  Last-token extract + drop-in empty scatter (bs=1) : {t_last_local:7.1f} us (excl. 14KB AR)")
+    print(
+        f"  Full interleave_rows [32768x7168] (excl. 470MB AG): {t_interleave_full:7.1f} us"
+    )
+    print(
+        f"  Last-token extract + drop-in empty scatter (bs=1) : {t_last_local:7.1f} us (excl. 14KB AR)"
+    )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bench", action="store_true", help="Run GPU microbenchmarks after unit tests.")
+    ap.add_argument(
+        "--bench", action="store_true", help="Run GPU microbenchmarks after unit tests."
+    )
     args, _ = ap.parse_known_args()
 
     test_all_gather_fp8_rank_major()
@@ -1022,4 +1293,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if "--bench" in sys.argv[1:] or os.environ.get("BENCH", "0") == "1":
+        sys.exit(main())
+    import pytest
+
+    sys.exit(pytest.main([__file__]))

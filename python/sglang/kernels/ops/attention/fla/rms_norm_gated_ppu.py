@@ -10,14 +10,14 @@ Controlled by `SGLANG_SAIL_RMS_NORM_GATED` (default disabled `"0"`; set `"1"` to
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.utils.device import is_sail
+from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -26,8 +26,7 @@ if TYPE_CHECKING:
 def rms_norm_gated_ppu_enabled() -> bool:
     if not is_sail():
         return False
-    raw = os.environ.get("SGLANG_SAIL_RMS_NORM_GATED", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return envs.SGLANG_SAIL_RMS_NORM_GATED.get()
 
 
 def _ranges_overlap(start_a: int, end_a: int, start_b: int, end_b: int) -> bool:
@@ -117,9 +116,7 @@ def _check_rms_norm_gated_ppu(
         num_heads = g.shape[-2]
         g_start = g.data_ptr()
         g_span_elems = (
-            (num_tokens - 1) * g.stride(-3) + num_heads * 128
-            if num_tokens > 0
-            else 0
+            (num_tokens - 1) * g.stride(-3) + num_heads * 128 if num_tokens > 0 else 0
         )
         g_end = g_start + g_span_elems * 2
     else:
@@ -219,6 +216,7 @@ def try_rms_norm_gated_ppu(
     prenorm: bool = False,
     residual_in_fp32: bool = False,
     eps: float = 1e-6,
+    inplace: bool = False,
 ) -> Optional[torch.Tensor]:
     """Run native PPU gated RMSNorm if eligible; return None to fall back."""
     if not rms_norm_gated_ppu_enabled():
@@ -249,13 +247,9 @@ def try_rms_norm_gated_ppu(
         g_arg = g.view(-1, 128)
     is_swish = activation in ("swish", "silu")
 
-    if inplace_safe:
-        _rms_norm_gated_inplace_op(
-            x_2d, g_arg, weight, float(eps), is_swish, g_strided
-        )
+    if inplace and inplace_safe:
+        _rms_norm_gated_inplace_op(x_2d, g_arg, weight, float(eps), is_swish, g_strided)
         return x
     y_2d = torch.empty_like(x_2d)
-    _rms_norm_gated_out_op(
-        x_2d, g_arg, weight, y_2d, float(eps), is_swish, g_strided
-    )
+    _rms_norm_gated_out_op(x_2d, g_arg, weight, y_2d, float(eps), is_swish, g_strided)
     return y_2d.view(x_shape_og)

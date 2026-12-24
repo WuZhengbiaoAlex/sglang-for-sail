@@ -15,7 +15,6 @@ buffer and returns strided views matching `causal_conv1d_fn`'s packed QKV layout
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
@@ -30,8 +29,9 @@ _BLOCK_D = 128
 
 
 def causal_conv1d_split_qkv_ppu_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_KDA_SPLIT_QKV_CONV1D", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_KDA_SPLIT_QKV_CONV1D.get()
 
 
 def causal_conv1d_split_qkv_ppu_covered(
@@ -51,9 +51,7 @@ def causal_conv1d_split_qkv_ppu_covered(
         return False
     if cache_indices is None or query_start_loc is None:
         return False
-    if cp_rank_major_size > 1 and (
-        mixed_qkv.shape[0] % int(cp_rank_major_size) != 0
-    ):
+    if cp_rank_major_size > 1 and (mixed_qkv.shape[0] % int(cp_rank_major_size) != 0):
         return False
     total_dim = int(q_dim) + int(k_dim) + int(v_dim)
     if (
@@ -72,20 +70,35 @@ def causal_conv1d_split_qkv_ppu_covered(
         or not mixed_qkv.is_cuda
         or mixed_qkv.stride(1) != 1
         or (mixed_qkv.stride(0) % 4) != 0
+        or (mixed_qkv.data_ptr() % 8) != 0
+    ):
+        return False
+    dev = mixed_qkv.device
+    if (
+        not cache_indices.is_cuda
+        or not query_start_loc.is_cuda
+        or cache_indices.device != dev
+        or query_start_loc.device != dev
     ):
         return False
     if (
         weight.ndim != 2
         or weight.shape != (total_dim, 4)
         or weight.dtype not in (torch.float32, torch.bfloat16)
+        or not weight.is_cuda
+        or weight.device != dev
         or not weight.is_contiguous()
+        or (weight.data_ptr() % (16 if weight.dtype == torch.float32 else 8)) != 0
     ):
         return False
     if bias is not None and (
         bias.ndim != 1
         or bias.shape[0] != total_dim
         or bias.dtype not in (torch.float32, torch.bfloat16)
+        or not bias.is_cuda
+        or bias.device != dev
         or not bias.is_contiguous()
+        or (bias.data_ptr() % (16 if bias.dtype == torch.float32 else 8)) != 0
     ):
         return False
     if (
@@ -94,9 +107,11 @@ def causal_conv1d_split_qkv_ppu_covered(
         or raw_conv_states.shape[2] != total_dim
         or raw_conv_states.dtype != torch.bfloat16
         or not raw_conv_states.is_cuda
+        or raw_conv_states.device != dev
         or raw_conv_states.stride(2) != 1
         or (raw_conv_states.stride(1) % 4) != 0
         or (raw_conv_states.stride(0) % 4) != 0
+        or (raw_conv_states.data_ptr() % 8) != 0
     ):
         return False
     return True

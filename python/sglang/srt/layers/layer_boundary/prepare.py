@@ -61,7 +61,7 @@ from sglang.srt.layers.layer_boundary.residual import (
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import (
     is_npu,
 )
@@ -440,8 +440,10 @@ def _update_read(
     starts its residual from its input. The first of ``read_gathers`` that
     takes the batch reads and gathers the input itself; its result is wrapped
     in GatheredInput so the entry's gather passes it through."""
-    sail_decode_sp_fp8 = quant_format == "sail_decode_sp_fp8"
-    inner_quant_format = "" if sail_decode_sp_fp8 else quant_format
+    sail_decode_sp_fp8 = (
+        quant_format == "sail_decode_sp_fp8" and not get_forward().sp_active
+    )
+    inner_quant_format = "" if quant_format == "sail_decode_sp_fp8" else quant_format
     enters = residual is None and enters_stack
     if pre_move is not None:
         hidden_states, residual = pre_move(hidden_states, residual)
@@ -467,7 +469,11 @@ def _update_read(
             quant_format=inner_quant_format,
             post_residual_addition=post_residual_addition,
         )
-    if sail_decode_sp_fp8 and hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2:
+    if (
+        sail_decode_sp_fp8
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.ndim == 2
+    ):
         from sglang.kernels.ops.memory.cp_fp8_allgather_ppu import (
             cp_quant_before_allgather_covered,
             quant_fp8_pack_local,
@@ -476,14 +482,9 @@ def _update_read(
 
         local_rows = int(hidden_states.shape[0])
         min_rows = max(1, envs.SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS.get())
-        if (
-            local_rows >= min_rows
-            and cp_quant_before_allgather_covered(hidden_states)
-        ):
+        if local_rows >= min_rows and cp_quant_before_allgather_covered(hidden_states):
             hidden_dim = int(hidden_states.shape[1])
-            packed_local = quant_fp8_pack_local(
-                hidden_states, local_rows, local_rows
-            )
+            packed_local = quant_fp8_pack_local(hidden_states, local_rows, local_rows)
             packed_full = attn_tp_gather(packed_local, owned=True)
             attn_full_rows = int(packed_full.shape[0])
             prequant = unpack_interleave_fp8(

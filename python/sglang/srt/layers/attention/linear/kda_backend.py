@@ -45,6 +45,7 @@ elif is_cpu():
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import (
@@ -166,11 +167,7 @@ class KDAKernelDispatcher:
             ):
                 rank0_log(
                     "SAIL KDA only supports fused decode and FlashKDA prefill"
-                    + (
-                        "/verify"
-                        if envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get() > 0
-                        else ""
-                    )
+                    + ("/verify" if envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get() > 0 else "")
                     + "; using Triton for unsupported backends."
                 )
             decode_backend = LinearAttnKernelBackend.TRITON
@@ -586,6 +583,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     # gfx950's one-kernel chain verify (kda_backend_hip), set in __init__.
     _hip_chain_verify_fn = None
+
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return bool(
+            is_sail()
+            and (
+                envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+                or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            )
+        )
 
     def _create_kernel_dispatcher(self, backends):
         verify_backend = backends.verify
@@ -1350,9 +1357,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     ):
                         fg_ov = torch.nn.functional.linear(f_a_ov, f_b_w_ov)
                     else:
-                        from sglang.kernels.ops.gemm import (
-                            kimi_k3_tiny_gemm as gemm,
-                        )
+                        from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                         fg_ov = gemm(f_a_ov.contiguous(), f_b_w_ov)
                     a = fg_ov.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
@@ -1405,9 +1410,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     layer, forward_batch, mixed_qkv, conv_states, cache_indices
                 )
 
-            q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-            k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-            v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
+            q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(
+                0
+            )  # n (h d) -> 1 n h d
+            k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(
+                0
+            )  # n (h d) -> 1 n h d
+            v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(
+                0
+            )  # n (h d) -> 1 n h d
 
             if fb_ov_future is not None:
                 fb_alt, fg_ov = fb_ov_future
@@ -1593,11 +1604,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # writes ring steps [0, verify_lens[i]) and commit folds at most commit_lens.
         replayssm_rawk = replayssm_g = replayssm_beta = None
         ring_kwargs = {}
+        is_unified_pool = bool(
+            getattr(mamba_cache_params, "_is_unified_mamba_pool", False)
+            or getattr(self.state_pool, "_is_unified_mamba_pool", False)
+        )
         if native_correction is not None:
             ring_kwargs = dict(
                 native_correction=native_correction,
                 native_key=mamba_cache_params.replayssm_normkey,
                 native_decay=mamba_cache_params.replayssm_decay,
+                allow_lazy=not is_unified_pool,
             )
         elif replayssm_on:
             replayssm_rawk = mamba_cache_params.replayssm_rawk
@@ -1643,9 +1659,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     if f_a.ndim == 2 and f_a.shape[0] > 12 and f_a.stride(-1) == 1:
                         fg = torch.nn.functional.linear(f_a, f_b_w)
                     else:
-                        from sglang.kernels.ops.gemm import (
-                            kimi_k3_tiny_gemm as gemm,
-                        )
+                        from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                         fg = gemm(f_a.contiguous(), f_b_w)
                 fg.record_stream(cur_stream)
@@ -1664,7 +1678,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             native_correction is None
             and getattr(layer, "_k3_deferred_fb_overlap", None) is not None
         ):
-            a = _finish_deferred_fb_overlap(a)
+            a = _finish_deferred_fb_overlap(a, logical_tokens=seq_len)
         if native_correction is None and self._can_run_dspark_cutedsl_mtp(
             layer=layer,
             mixed_qkv=mixed_qkv,
@@ -1899,7 +1913,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # will not run the TC-WY kernel (e.g. T > 8, FP32 state, non-FlashKDA,
         # ragged/tree verify), flush pending commits before reading ssm_states
         # (or fail fast if an earlier layer already mutated the ring buffer).
-        if not torch.cuda.is_current_stream_capturing():
+        if (
+            is_sail()
+            and torch.cuda.is_available()
+            and (
+                envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+                or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             from sglang.kernels.jit.kda_replayssm_ppu import (
                 _HAS_PENDING_LAZY_COMMIT,
                 flush_pending_kda_commit,
@@ -1909,33 +1931,43 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
             if _HAS_PENDING_LAZY_COMMIT:
-                will_use_tc_wy = is_kda_lazy_verify_eligible(
-                    batch_size=int(cache_indices.numel()),
-                    in_capture=False,
-                    rewritten_idle=False,
-                    topk=self.topk,
-                    is_target_verify=bool(
-                        forward_batch.forward_mode.is_target_verify()
-                    ),
-                    ragged_verify_layout=ragged_layout,
-                    retrieve_parent_token=retrieve_parent_token,
-                    verify_backend=self.kernel_dispatcher.verify_backend,
-                    ssm_states=ssm_states,
-                    native_correction=native_correction,
-                    require_native_correction=True,
-                    draft_token_num=draft_token_num,
-                    require_draft_token_num=True,
-                    ring_len=(
-                        int(native_correction.shape[-2])
-                        if native_correction is not None
-                        else None
-                    ),
-                    lower_bound=layer.lower_bound,
-                    check_lower_bound=True,
-                    q=q,
-                    device=ssm_states.device,
-                    check_captured_graph=False,
-                ) and (dense_token_indices is None)
+                is_rewritten_idle = (
+                    getattr(forward_batch, "_original_forward_mode", None)
+                    == ForwardMode.IDLE
+                    and not forward_batch.forward_mode.is_idle()
+                )
+                will_use_tc_wy = (
+                    not is_unified_pool
+                    and is_kda_lazy_verify_eligible(
+                        batch_size=int(cache_indices.numel()),
+                        in_capture=False,
+                        rewritten_idle=is_rewritten_idle,
+                        topk=self.topk,
+                        is_target_verify=bool(
+                            forward_batch.forward_mode.is_target_verify()
+                        ),
+                        ragged_verify_layout=ragged_layout,
+                        retrieve_parent_token=retrieve_parent_token,
+                        verify_backend=self.kernel_dispatcher.verify_backend,
+                        ssm_states=ssm_states,
+                        native_correction=native_correction,
+                        require_native_correction=True,
+                        draft_token_num=draft_token_num,
+                        require_draft_token_num=True,
+                        ring_len=(
+                            int(native_correction.shape[-2])
+                            if native_correction is not None
+                            else None
+                        ),
+                        lower_bound=layer.lower_bound,
+                        check_lower_bound=True,
+                        q=q,
+                        device=ssm_states.device,
+                        check_captured_graph=False,
+                        allow_lazy=not is_unified_pool,
+                    )
+                    and (dense_token_indices is None)
+                )
                 if not will_use_tc_wy:
                     if is_lazy_verify_ring_mutated(
                         ssm_states.device, temporal=ssm_states
@@ -1946,9 +1978,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                             "the ReplaySSM ring buffer, so a later layer cannot "
                             "fall back and flush prior-generation pending commits."
                         )
-                    flush_pending_kda_commit(
-                        ssm_states.device, temporal=ssm_states
-                    )
+                    flush_pending_kda_commit(ssm_states.device, temporal=ssm_states)
                     set_last_verify_lazy(ssm_states.device, False)
 
         core_attn_out = self.kernel_dispatcher.target_verify(

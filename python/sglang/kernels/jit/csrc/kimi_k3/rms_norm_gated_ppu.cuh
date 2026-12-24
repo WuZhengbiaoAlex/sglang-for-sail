@@ -15,13 +15,14 @@
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
 
 namespace sglang::rms_norm_gated_ppu {
 
@@ -96,7 +97,7 @@ __global__ void rms_norm_gated_d128_kernel(
     const __nv_bfloat16* w_bf16 = static_cast<const __nv_bfloat16*>(weight_ptr);
     const uint4 wv = *reinterpret_cast<const uint4*>(w_bf16 + col);
     const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 fw = __bfloat1622float2(wb[i]);
       wf[2 * i] = fw.x;
@@ -124,9 +125,9 @@ __global__ void rms_norm_gated_d128_kernel(
     sum_sq = fmaf(fx3.y, fx3.y, sum_sq);
   }
 
-  // All 32 warp lanes participate uniformly in the 16-lane sub-warp reduction
-  // (no cross-half-warp leakage since d in {8,4,2,1} never flips bit 4).
-  #pragma unroll
+// All 32 warp lanes participate uniformly in the 16-lane sub-warp reduction
+// (no cross-half-warp leakage since d in {8,4,2,1} never flips bit 4).
+#pragma unroll
   for (int d = kThreadsPerRow / 2; d >= 1; d >>= 1) {
     sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, d, kThreadsPerRow);
   }
@@ -192,34 +193,36 @@ void rms_norm_gated_d128(
     bool g_strided) {
   using namespace ::sglang::host;
 
-  RuntimeCheck(x.ndim() == 2 && y.ndim() == 2,
-               "rms_norm_gated_ppu: x and y must be 2D [num_rows, 128]");
-  RuntimeCheck(x.device().device_type == kDLCUDA && g.device().device_type == kDLCUDA &&
-                   y.device().device_type == kDLCUDA,
-               "rms_norm_gated_ppu: x, g, y must be CUDA tensors");
+  RuntimeCheck(x.ndim() == 2 && y.ndim() == 2, "rms_norm_gated_ppu: x and y must be 2D [num_rows, 128]");
+  RuntimeCheck(
+      x.device().device_type == kDLCUDA && g.device().device_type == kDLCUDA && y.device().device_type == kDLCUDA,
+      "rms_norm_gated_ppu: x, g, y must be CUDA tensors");
   const int dev_id = x.device().device_id;
-  RuntimeCheck(g.device().device_id == dev_id && y.device().device_id == dev_id,
-               "rms_norm_gated_ppu: x, g, y must be on the same CUDA device");
-  RuntimeCheck(is_bf16(x) && is_bf16(g) && is_bf16(y),
-               "rms_norm_gated_ppu: x, g, y must be bfloat16");
+  RuntimeCheck(
+      g.device().device_id == dev_id && y.device().device_id == dev_id,
+      "rms_norm_gated_ppu: x, g, y must be on the same CUDA device");
+  RuntimeCheck(is_bf16(x) && is_bf16(g) && is_bf16(y), "rms_norm_gated_ppu: x, g, y must be bfloat16");
 
   const int64_t num_rows = x.size(0);
   RuntimeCheck(num_rows >= 0, "rms_norm_gated_ppu: num_rows must be >= 0");
-  RuntimeCheck(x.size(1) == kHeadDim && y.size(1) == kHeadDim && y.size(0) == num_rows,
-               "rms_norm_gated_ppu: x and y shape must be [num_rows, 128]");
-  RuntimeCheck(x.stride(1) == 1 && y.stride(1) == 1,
-               "rms_norm_gated_ppu: x and y inner stride must be 1");
-  RuntimeCheck(num_rows <= 1 || (x.stride(0) == kHeadDim && y.stride(0) == kHeadDim),
-               "rms_norm_gated_ppu: x and y must be contiguous");
+  RuntimeCheck(
+      x.size(1) == kHeadDim && y.size(1) == kHeadDim && y.size(0) == num_rows,
+      "rms_norm_gated_ppu: x and y shape must be [num_rows, 128]");
+  RuntimeCheck(x.stride(1) == 1 && y.stride(1) == 1, "rms_norm_gated_ppu: x and y inner stride must be 1");
+  RuntimeCheck(
+      num_rows <= 1 || (x.stride(0) == kHeadDim && y.stride(0) == kHeadDim),
+      "rms_norm_gated_ppu: x and y must be contiguous");
 
   int weight_mode = 0;
   const void* weight_ptr = nullptr;
   uintptr_t w_bytes = 0;
   if (has_weight) {
-    RuntimeCheck(w.ndim() == 1 && w.size(0) == kHeadDim && w.stride(0) == 1,
-                 "rms_norm_gated_ppu: weight must be contiguous 1D [128]");
-    RuntimeCheck(w.device().device_type == kDLCUDA && w.device().device_id == dev_id,
-                 "rms_norm_gated_ppu: weight must be on the same CUDA device as x");
+    RuntimeCheck(
+        w.ndim() == 1 && w.size(0) == kHeadDim && w.stride(0) == 1,
+        "rms_norm_gated_ppu: weight must be contiguous 1D [128]");
+    RuntimeCheck(
+        w.device().device_type == kDLCUDA && w.device().device_id == dev_id,
+        "rms_norm_gated_ppu: weight must be on the same CUDA device as x");
     if (is_fp32(w)) {
       weight_mode = 1;
       w_bytes = static_cast<uintptr_t>(kHeadDim) * sizeof(float);
@@ -229,8 +232,9 @@ void rms_norm_gated_d128(
     } else {
       RuntimeCheck(false, "rms_norm_gated_ppu: weight must be float32 or bfloat16");
     }
-    RuntimeCheck(w.data_ptr() != nullptr && (reinterpret_cast<uintptr_t>(w.data_ptr()) % 16) == 0,
-                 "rms_norm_gated_ppu: weight must be non-null and 16-byte aligned");
+    RuntimeCheck(
+        w.data_ptr() != nullptr && (reinterpret_cast<uintptr_t>(w.data_ptr()) % 16) == 0,
+        "rms_norm_gated_ppu: weight must be non-null and 16-byte aligned");
     weight_ptr = w.data_ptr();
   }
 
@@ -238,28 +242,32 @@ void rms_norm_gated_d128(
   int64_t num_heads = 1;
   int64_t g_tok_stride = 0;
   if (g_strided) {
-    RuntimeCheck(g.ndim() == 3 && g.size(2) == kHeadDim,
-                 "rms_norm_gated_ppu: strided g must be 3D [num_tokens, num_heads, 128]");
+    RuntimeCheck(
+        g.ndim() == 3 && g.size(2) == kHeadDim,
+        "rms_norm_gated_ppu: strided g must be 3D [num_tokens, num_heads, 128]");
     num_tokens = g.size(0);
     num_heads = g.size(1);
-    RuntimeCheck(num_tokens >= 0 && num_heads > 0 && num_heads <= kMaxGridY,
-                 "rms_norm_gated_ppu: invalid strided g dimensions");
-    RuntimeCheck((num_rows % num_heads) == 0 && (num_rows / num_heads) == num_tokens,
-                 "rms_norm_gated_ppu: g numel must match x numel");
-    RuntimeCheck(num_tokens <= kMaxGridX * kRowsPerBlock,
-                 "rms_norm_gated_ppu: num_tokens exceeds grid limit");
-    RuntimeCheck(g.stride(2) == 1 && (num_heads <= 1 || g.stride(1) == kHeadDim),
-                 "rms_norm_gated_ppu: strided g head layout must be contiguous");
+    RuntimeCheck(
+        num_tokens >= 0 && num_heads > 0 && num_heads <= kMaxGridY, "rms_norm_gated_ppu: invalid strided g dimensions");
+    RuntimeCheck(
+        (num_rows % num_heads) == 0 && (num_rows / num_heads) == num_tokens,
+        "rms_norm_gated_ppu: g numel must match x numel");
+    RuntimeCheck(num_tokens <= kMaxGridX * kRowsPerBlock, "rms_norm_gated_ppu: num_tokens exceeds grid limit");
+    RuntimeCheck(
+        g.stride(2) == 1 && (num_heads <= 1 || g.stride(1) == kHeadDim),
+        "rms_norm_gated_ppu: strided g head layout must be contiguous");
     g_tok_stride = g.stride(0);
-    RuntimeCheck(num_tokens <= 1 || (g_tok_stride >= 0 && (g_tok_stride % 8) == 0),
-                 "rms_norm_gated_ppu: strided g token stride must be non-negative multiple of 8");
+    RuntimeCheck(
+        num_tokens <= 1 || (g_tok_stride >= 0 && (g_tok_stride % 8) == 0),
+        "rms_norm_gated_ppu: strided g token stride must be non-negative multiple of 8");
   } else {
-    RuntimeCheck(g.ndim() == 2 && g.size(0) == num_rows && g.size(1) == kHeadDim,
-                 "rms_norm_gated_ppu: contiguous g must be 2D [num_rows, 128]");
-    RuntimeCheck(g.stride(1) == 1 && (num_rows <= 1 || g.stride(0) == kHeadDim),
-                 "rms_norm_gated_ppu: contiguous g must be row-major contiguous");
-    RuntimeCheck(num_rows <= kMaxGridX * kRowsPerBlock,
-                 "rms_norm_gated_ppu: num_rows exceeds grid limit");
+    RuntimeCheck(
+        g.ndim() == 2 && g.size(0) == num_rows && g.size(1) == kHeadDim,
+        "rms_norm_gated_ppu: contiguous g must be 2D [num_rows, 128]");
+    RuntimeCheck(
+        g.stride(1) == 1 && (num_rows <= 1 || g.stride(0) == kHeadDim),
+        "rms_norm_gated_ppu: contiguous g must be row-major contiguous");
+    RuntimeCheck(num_rows <= kMaxGridX * kRowsPerBlock, "rms_norm_gated_ppu: num_rows exceeds grid limit");
   }
 
   if (num_rows == 0) {
@@ -269,26 +277,26 @@ void rms_norm_gated_d128(
   const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x.data_ptr());
   const uintptr_t g_addr = reinterpret_cast<uintptr_t>(g.data_ptr());
   const uintptr_t y_addr = reinterpret_cast<uintptr_t>(y.data_ptr());
-  RuntimeCheck(x.data_ptr() != nullptr && (x_addr % 16) == 0,
-               "rms_norm_gated_ppu: x must be non-null and 16-byte aligned");
-  RuntimeCheck(g.data_ptr() != nullptr && (g_addr % 16) == 0,
-               "rms_norm_gated_ppu: g must be non-null and 16-byte aligned");
-  RuntimeCheck(y.data_ptr() != nullptr && (y_addr % 16) == 0,
-               "rms_norm_gated_ppu: y must be non-null and 16-byte aligned");
+  RuntimeCheck(
+      x.data_ptr() != nullptr && (x_addr % 16) == 0, "rms_norm_gated_ppu: x must be non-null and 16-byte aligned");
+  RuntimeCheck(
+      g.data_ptr() != nullptr && (g_addr % 16) == 0, "rms_norm_gated_ppu: g must be non-null and 16-byte aligned");
+  RuntimeCheck(
+      y.data_ptr() != nullptr && (y_addr % 16) == 0, "rms_norm_gated_ppu: y must be non-null and 16-byte aligned");
 
   const uintptr_t xy_bytes = static_cast<uintptr_t>(num_rows) * kHeadDim * sizeof(__nv_bfloat16);
-  const uintptr_t g_bytes = g_strided
-      ? (static_cast<uintptr_t>(num_tokens - 1) * static_cast<uintptr_t>(g_tok_stride) +
-         static_cast<uintptr_t>(num_heads) * kHeadDim) * sizeof(__nv_bfloat16)
-      : xy_bytes;
-  RuntimeCheck(y_addr == x_addr || !byte_ranges_overlap(y_addr, xy_bytes, x_addr, xy_bytes),
-               "rms_norm_gated_ppu: y must either match x identically or not overlap x");
-  RuntimeCheck(!byte_ranges_overlap(y_addr, xy_bytes, g_addr, g_bytes),
-               "rms_norm_gated_ppu: y must not overlap g");
+  const uintptr_t g_bytes = g_strided ? (static_cast<uintptr_t>(num_tokens - 1) * static_cast<uintptr_t>(g_tok_stride) +
+                                         static_cast<uintptr_t>(num_heads) * kHeadDim) *
+                                            sizeof(__nv_bfloat16)
+                                      : xy_bytes;
+  RuntimeCheck(
+      y_addr == x_addr || !byte_ranges_overlap(y_addr, xy_bytes, x_addr, xy_bytes),
+      "rms_norm_gated_ppu: y must either match x identically or not overlap x");
+  RuntimeCheck(!byte_ranges_overlap(y_addr, xy_bytes, g_addr, g_bytes), "rms_norm_gated_ppu: y must not overlap g");
   if (has_weight) {
     const uintptr_t w_addr = reinterpret_cast<uintptr_t>(weight_ptr);
-    RuntimeCheck(!byte_ranges_overlap(y_addr, xy_bytes, w_addr, w_bytes),
-                 "rms_norm_gated_ppu: y must not overlap weight");
+    RuntimeCheck(
+        !byte_ranges_overlap(y_addr, xy_bytes, w_addr, w_bytes), "rms_norm_gated_ppu: y must not overlap weight");
   }
 
   const auto* x_ptr = static_cast<const __nv_bfloat16*>(x.data_ptr());
@@ -307,7 +315,15 @@ void rms_norm_gated_d128(
     }
     LaunchKernel(grid, dim3(kThreadsPerBlock), x.device())(
         rms_norm_gated_d128_kernel<kSw, kWm, kSt>,
-        x_ptr, g_ptr, weight_ptr, y_ptr, eps_f, num_rows, num_tokens, num_heads, g_tok_stride);
+        x_ptr,
+        g_ptr,
+        weight_ptr,
+        y_ptr,
+        eps_f,
+        num_rows,
+        num_tokens,
+        num_heads,
+        g_tok_stride);
   };
 
   auto dispatch_weight = [&]<bool kSw, bool kSt>() {

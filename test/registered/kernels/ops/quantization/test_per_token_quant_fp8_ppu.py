@@ -11,13 +11,20 @@ from sglang.kernels.ops.quantization.per_token_quant_fp8 import (
     per_token_quant_fp8_interleave,
     per_token_quant_fp8_interleave_dual,
 )
+from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA/PPU device required"
+    not (torch.cuda.is_available() and get_device_sm() >= 89),
+    reason="SM89+ CUDA/PPU device with FP8 support required",
 )
+
+
+@pytest.fixture(autouse=True)
+def _enable_sail_per_token_quant_fp8_reg(monkeypatch):
+    monkeypatch.setenv("SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG", "1")
 
 
 def _fp64_quant_ref(x: torch.Tensor, scale_eps: float = 0.0):
@@ -25,9 +32,13 @@ def _fp64_quant_ref(x: torch.Tensor, scale_eps: float = 0.0):
     amax = xf.abs().amax(dim=-1, keepdim=True)
     scale = (amax.double() / 448.0).float()
     if scale_eps > 0.0:
-        scale_inv = torch.where(scale > scale_eps, (1.0 / scale.double()).float(), torch.zeros_like(scale))
+        scale_inv = torch.where(
+            scale > scale_eps, (1.0 / scale.double()).float(), torch.zeros_like(scale)
+        )
     else:
-        scale_inv = torch.where(scale == 0.0, torch.zeros_like(scale), (1.0 / scale.double()).float())
+        scale_inv = torch.where(
+            scale == 0.0, torch.zeros_like(scale), (1.0 / scale.double()).float()
+        )
     if x.dtype == torch.float16:
         # Match SM89+ per_token_quant_store packed mul.rn.f16x2 fast path when scale_inv <= 65504
         use_f16 = scale_inv <= 65504.0
@@ -56,12 +67,17 @@ def _fp64_quant_ref(x: torch.Tensor, scale_eps: float = 0.0):
         (640, 7168),
         (1024, 7168),
         (640, 12288),  # Exercises BF16 persistent_kernel on PPU (M >= 624, K > 8192)
-        (32, 7164),    # K % 4 == 0, not % 8
-        (32, 7160),    # K % 8 == 0, not % 16
+        (32, 7164),  # K % 4 == 0, not % 8
+        (32, 7160),  # K % 8 == 0, not % 16
     ],
 )
 def test_per_token_quant_fp8_exact_parity(dtype, M, K):
-    if dtype != torch.bfloat16 and (M, K) not in ((16, 512), (440, 7168), (640, 7168), (32, 7164)):
+    if dtype != torch.bfloat16 and (M, K) not in (
+        (16, 512),
+        (440, 7168),
+        (640, 7168),
+        (32, 7164),
+    ):
         pytest.skip("covered by BF16 full matrix")
     torch.manual_seed(11 + M + K)
     x = torch.randn(M, K, dtype=dtype, device="cuda") * 3.0
@@ -86,7 +102,9 @@ def test_per_token_quant_fp8_padded_output():
     torch.manual_seed(29)
     M, M_out, K = 440, 512, 7168
     x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda") * 2.0
-    oq = torch.full((M_out, K), 0, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    oq = torch.full((M_out, K), 0, dtype=torch.uint8, device="cuda").view(
+        torch.float8_e4m3fn
+    )
     os_ = torch.full((M_out, 1), -1.0, dtype=torch.float32, device="cuda")
     per_token_quant_fp8(x, oq, os_)
     torch.cuda.synchronize()
@@ -106,7 +124,7 @@ def test_per_token_quant_fp8_padded_output():
         (640, 16, 12288),  # Exercises BF16 interleave_persistent_kernel on PPU
         (64, 4, 1536),
         (32, 4, 7160),
-        (0, 4, 7168),      # Zero input rows with non-zero padded output rows
+        (0, 4, 7168),  # Zero input rows with non-zero padded output rows
     ],
 )
 def test_per_token_quant_fp8_interleave_and_dual(to_rank_major, M_in, cp_size, K):
@@ -121,20 +139,26 @@ def test_per_token_quant_fp8_interleave_and_dual(to_rank_major, M_in, cp_size, K
     oq_d = torch.empty_like(oq)
     os_d = torch.empty_like(os_)
     raw_d = torch.empty(M_out, K, dtype=torch.bfloat16, device="cuda")
-    per_token_quant_fp8_interleave_dual(x, oq_d, os_d, raw_d, cp_size, rank_rows, to_rank_major)
+    per_token_quant_fp8_interleave_dual(
+        x, oq_d, os_d, raw_d, cp_size, rank_rows, to_rank_major
+    )
     torch.cuda.synchronize()
 
     assert torch.equal(oq.view(torch.uint8), oq_d.view(torch.uint8))
     assert torch.equal(os_, os_d)
 
     t = torch.arange(M_out, device="cuda")
-    src = (t % rank_rows) * cp_size + (t // rank_rows) if to_rank_major else (t % cp_size) * rank_rows + (t // cp_size)
+    src = (
+        (t % rank_rows) * cp_size + (t // rank_rows)
+        if to_rank_major
+        else (t % cp_size) * rank_rows + (t // cp_size)
+    )
     ref_raw = torch.zeros(M_out, K, dtype=torch.bfloat16, device="cuda")
     valid = src < M_in
     if M_in > 0:
         ref_raw[valid] = x[src[valid]]
     assert torch.equal(raw_d, ref_raw)
-    ref_q, ref_s = _fp64_quant_ref(ref_raw, scale_eps=1e-37)
+    ref_q, ref_s = _fp64_quant_ref(ref_raw, scale_eps=1.17549435e-38)
     assert torch.equal(os_, ref_s)
     assert torch.equal(oq.view(torch.uint8), ref_q.view(torch.uint8))
 
@@ -189,7 +213,9 @@ def test_per_token_quant_fp8_adversarial_alignment_and_aliasing():
     per_token_quant_fp8(x_8b, oq_640, os_640)
     torch.cuda.synchronize()
     ref_q_8b, ref_s_8b = _fp64_quant_ref(x_8b)
-    assert torch.equal(os_640, ref_s_8b) and torch.equal(oq_640.view(torch.uint8), ref_q_8b.view(torch.uint8))
+    assert torch.equal(os_640, ref_s_8b) and torch.equal(
+        oq_640.view(torch.uint8), ref_q_8b.view(torch.uint8)
+    )
 
     #    - 1B-aligned output_q safely routes to kVecSize=8 (element-wise store)
     x_16b = torch.randn(640, 7168, dtype=torch.bfloat16, device="cuda")
@@ -198,7 +224,9 @@ def test_per_token_quant_fp8_adversarial_alignment_and_aliasing():
     per_token_quant_fp8(x_16b, oq_1b, os_640)
     torch.cuda.synchronize()
     ref_q_1b, ref_s_1b = _fp64_quant_ref(x_16b)
-    assert torch.equal(os_640, ref_s_1b) and torch.equal(oq_1b.view(torch.uint8), ref_q_1b.view(torch.uint8))
+    assert torch.equal(os_640, ref_s_1b) and torch.equal(
+        oq_1b.view(torch.uint8), ref_q_1b.view(torch.uint8)
+    )
 
     #    - 2B-aligned BF16 input rejected cleanly instead of misaligned vector load UB
     x_2b = buf_8b[1 : 1 + 16 * 7168].view(16, 7168)

@@ -5,13 +5,12 @@ Fuses `situ_and_mul(gate_up, beta, linear_beta)` and `sglang_per_token_quant_fp8
 into a single kernel pass, eliminating the intermediate `[M, I]` BF16 HBM
 write/read round-trip before W8A8 FP8 `down_proj`.
 
-Controlled by `SGLANG_SAIL_FUSED_SITU_QUANT_FP8` (default `"1"`).
+Controlled by `SGLANG_SAIL_FUSED_SITU_QUANT_FP8` (default disabled `"0"`).
 """
 
 from __future__ import annotations
 
 import math
-import os
 import struct
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -25,16 +24,9 @@ if TYPE_CHECKING:
 
 
 def situ_and_mul_quant_fp8_ppu_enabled() -> bool:
-    # Honor canonical SGLANG_SAIL_FUSED_SITU_QUANT_FP8 and legacy rollback alias
-    # SGLANG_SAIL_FUSE_SITU_QUANT_FP8 (if explicitly disabled).
-    raw = os.environ.get("SGLANG_SAIL_FUSED_SITU_QUANT_FP8")
-    if raw is None:
-        raw = os.environ.get("SGLANG_SAIL_FUSE_SITU_QUANT_FP8", "0")
-    else:
-        alias = os.environ.get("SGLANG_SAIL_FUSE_SITU_QUANT_FP8")
-        if alias is not None and alias.strip().lower() in ("0", "false", "off", "no"):
-            return False
-    return raw.strip().lower() not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_FUSED_SITU_QUANT_FP8.get()
 
 
 _INT32_MAX = 2147483647

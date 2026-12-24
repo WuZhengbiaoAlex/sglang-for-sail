@@ -558,9 +558,7 @@ def cp_gather_last_tokens(
     last_global_indices = _compute_last_token_global_indices(forward_batch)
     bs = len(last_global_indices)
 
-    with use_symmetric_memory(
-        cp_group, disabled=not is_allocation_symmetric()
-    ):
+    with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
         out = x.new_zeros((bs, *x.shape[1:]))
 
     local_dst: list[int] = []

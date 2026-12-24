@@ -94,9 +94,15 @@ def interleave_rows_quant_fp8(
     sequence_total = x.shape[0] if to_rank_major else output_rows
     assert rank_total % cp_size == 0 and sequence_total <= rank_total
     width = x.shape[1]
-    out_q = torch.empty((output_rows, width), dtype=torch.float8_e4m3fn, device=x.device)
+    out_q = torch.empty(
+        (output_rows, width), dtype=torch.float8_e4m3fn, device=x.device
+    )
     out_s = torch.empty((output_rows, 1), dtype=torch.float32, device=x.device)
-    out_raw = torch.empty((output_rows, width), dtype=x.dtype, device=x.device) if return_raw else None
+    out_raw = (
+        torch.empty((output_rows, width), dtype=x.dtype, device=x.device)
+        if return_raw
+        else None
+    )
     if output_rows and width:
         rank_rows = rank_total // cp_size
         if return_raw:

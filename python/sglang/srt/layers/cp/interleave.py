@@ -151,12 +151,8 @@ def all_gather_fp8_rank_major(
         local_q_wire = local_q.view(torch.uint8)
 
     gathered_rows = cp_size * rank_rows
-    with use_symmetric_memory(
-        cp_group, disabled=not is_allocation_symmetric()
-    ):
-        gathered_q_wire = local_q_wire.new_empty(
-            (gathered_rows, local_q_wire.shape[1])
-        )
+    with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
+        gathered_q_wire = local_q_wire.new_empty((gathered_rows, local_q_wire.shape[1]))
         gathered_scale = local_scale.new_empty((gathered_rows, 1))
 
     cp_group.all_gather_into_tensor(gathered_q_wire, local_q_wire)
@@ -427,7 +423,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
                 return (empty_q, empty_s), x.new_empty((0, *x.shape[1:]))
             return empty_q, empty_s
 
-        if not return_bf16 and is_sail() and envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get():
+        if (
+            not return_bf16
+            and is_sail()
+            and envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get()
+        ):
             from sglang.kernels.ops.memory.cp_fp8_allgather_ppu import (
                 cp_quant_before_allgather_covered,
                 cp_quant_before_allgather_enabled,

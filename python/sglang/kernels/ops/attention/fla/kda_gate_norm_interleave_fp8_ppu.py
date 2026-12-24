@@ -6,19 +6,18 @@ on Kimi-K3.1 CP Prefill with a single persistent CUDA JIT kernel, eliminating th
 intermediate [T, H*128] BF16 HBM round-trip and supporting optional direct
 hierarchical 2-stage CP16 row ordering (`hier_chunk_rows > 0`).
 
-Controlled by `SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8` (default `"1"`).
+Controlled by `SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8` (default disabled `"0"`).
 """
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -27,8 +26,9 @@ _SUPPORTED_HEADS = (3, 4, 6, 8, 12, 16)
 
 
 def kda_gate_norm_interleave_fp8_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8.get()
 
 
 def kda_gate_norm_interleave_fp8_covered(

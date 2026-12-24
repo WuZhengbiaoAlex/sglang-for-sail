@@ -40,12 +40,19 @@ def sail_is_kimi_w8a8_enabled(hf_config: Any = None) -> bool:
 
 
 def sail_kimi_presharded_shard_config_entries(model_config: Any) -> Dict[str, Any]:
-    if not sail_is_kimi_w8a8_enabled(getattr(model_config, "hf_config", None)):
-        return {}
-    parallel = get_parallel()
-    entries: Dict[str, Any] = {"sail_kimi_dense_w8a8": True}
-    if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
-        entries["sail_kimi_dense_replicated_q"] = True
+    entries: Dict[str, Any] = {}
+    if sail_is_kimi_w8a8_enabled(getattr(model_config, "hf_config", None)):
+        parallel = get_parallel()
+        entries["sail_kimi_dense_w8a8"] = True
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA.get():
+            entries["sail_kimi_dense_w8a8_extra"] = True
+        if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
+            entries["sail_kimi_dense_replicated_q"] = True
+    if get_platform().is_sail:
+        if envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get():
+            entries["sail_dflash_mlp_w8a8"] = True
+        if envs.SGLANG_SAIL_DFLASH_FC_W8A8.get():
+            entries["sail_dflash_fc_w8a8"] = True
     return entries
 
 
@@ -130,9 +137,18 @@ class OnlineChannelwiseFp8LinearMethod(UnquantizedLinearMethod):
                     layer.channel_scale.copy_(backup_scale)
             layer.weight.data = packed
         self._clear_reload_state(layer)
+        self._run_post_quant_hooks(layer)
 
     def commit_reload_from_host(self, layer: torch.nn.Module) -> None:
         self._clear_reload_state(layer)
+
+    @staticmethod
+    def _run_post_quant_hooks(layer: torch.nn.Module) -> None:
+        hooks = getattr(layer, "_sail_post_fp8_weight_hooks", None)
+        if not hooks:
+            return
+        for hook in hooks:
+            hook()
 
     def finish_reload_from_host(
         self, layer: torch.nn.Module, target_device: torch.device
@@ -165,6 +181,7 @@ class OnlineChannelwiseFp8LinearMethod(UnquantizedLinearMethod):
                 del layer._reload_fp8_weight
             if hasattr(layer, "_reload_device_dirty"):
                 del layer._reload_device_dirty
+        self._run_post_quant_hooks(layer)
 
     def postprocess_on_host_if_staged(
         self, layer: torch.nn.Module, target_device: torch.device
@@ -176,6 +193,7 @@ class OnlineChannelwiseFp8LinearMethod(UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.weight.dtype == torch.float8_e4m3fn:
+            self._run_post_quant_hooks(layer)
             return
         if hasattr(layer, "_reload_fp8_weight"):
             sglang_per_token_quant_fp8(
@@ -185,10 +203,12 @@ class OnlineChannelwiseFp8LinearMethod(UnquantizedLinearMethod):
             )
             layer.weight.data = layer._reload_fp8_weight
             del layer._reload_fp8_weight
+            self._run_post_quant_hooks(layer)
             return
         weight, scale = sglang_per_token_quant_fp8(layer.weight.data.contiguous())
         layer.weight.data = weight
         layer.register_buffer("channel_scale", scale)
+        self._run_post_quant_hooks(layer)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         # The checkpoint loaders write BF16 shards into the existing Parameter.
@@ -333,8 +353,6 @@ def sail_enable_kimi_dense_fp8(layers: torch.nn.Module) -> None:
         "gate_up_proj",
         "down_proj",
         "routed_expert_up_proj",
-        "routed_expert_down_proj",
-        "g_proj",
         "qkv_proj",
         "fused_qkvg_proj",
         "fused_qkvgbfa_proj",
@@ -345,6 +363,8 @@ def sail_enable_kimi_dense_fp8(layers: torch.nn.Module) -> None:
         "kv_a_proj_with_mqa",
         "o_proj",
     }
+    if envs.SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA.get():
+        projections.update({"routed_expert_down_proj", "g_proj"})
     parallel = get_parallel()
     replicated_q = set()
     if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
@@ -385,7 +405,7 @@ def sail_enable_kimi_dense_fp8(layers: torch.nn.Module) -> None:
     )
 
 
-def sail_enable_dflash_mlp_fp8(model: torch.nn.Module) -> None:
+def sail_enable_dflash_mlp_fp8(model: torch.nn.Module) -> int:
     """Opt-in SAIL channel-wise FP8 W8A8 for DFlash draft MLP layers.
 
     Excludes ``fc`` by default (keeping it BF16 preserves speculative
@@ -399,19 +419,21 @@ def sail_enable_dflash_mlp_fp8(model: torch.nn.Module) -> None:
             or envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
         )
     ):
-        return
+        return 0
     if get_device_sm() < 89 or not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
-        return
+        return 0
     if _is_deterministic_inference_enabled():
-        return
+        return 0
     include_mlp = envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
     include_fc = envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
     count = 0
     for name, layer in model.named_modules():
         leaf = name.rsplit(".", 1)[-1]
-        eligible = (include_mlp and ".mlp." in f".{name}." and leaf in {"gate_up_proj", "down_proj"}) or (
-            include_fc and leaf == "fc"
-        )
+        eligible = (
+            include_mlp
+            and ".mlp." in f".{name}."
+            and leaf in {"gate_up_proj", "down_proj"}
+        ) or (include_fc and leaf == "fc")
         if not eligible:
             continue
         if type(getattr(layer, "quant_method", None)) is not UnquantizedLinearMethod:
@@ -432,3 +454,4 @@ def sail_enable_dflash_mlp_fp8(model: torch.nn.Module) -> None:
             count,
             include_fc,
         )
+    return count

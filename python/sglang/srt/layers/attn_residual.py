@@ -157,7 +157,7 @@ def _aggregate_sm8x(
     assert delta is None or delta.is_contiguous()
     from sglang.srt.environ import envs
 
-    if envs.SGLANG_SAIL_ATTN_RES_CUDA_JIT.get():
+    if is_sail() and envs.SGLANG_SAIL_ATTN_RES_CUDA_JIT.get():
         from sglang.kernels.ops.attention.attn_res_ppu import (
             attn_res_ppu,
             attn_res_ppu_covered,

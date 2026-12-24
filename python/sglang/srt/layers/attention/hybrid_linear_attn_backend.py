@@ -37,7 +37,10 @@ from sglang.srt.layers.attention.mamba.replay_state_indices_validator import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayer
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    _has_pending_kda_lazy_or_events,
+)
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -105,6 +108,18 @@ def _is_dense_target_verify(
     mamba_cache = (
         getattr(mamba_pool, "mamba_cache", None) if mamba_pool is not None else None
     )
+    # Fail closed under Unified Memory Pool: band relayout (`arena.move_units`)
+    # can move physical temporal slots outside alloc/free hooks.
+    req_state_slots = getattr(getattr(req_to_token_pool, "state", None), "slots", None)
+    if (
+        getattr(mamba_pool, "_is_unified_mamba_pool", False)
+        or getattr(mamba_cache, "_is_unified_mamba_pool", False)
+        or (
+            req_state_slots is not None
+            and type(req_state_slots).__name__ == "UnifiedMambaSlotAllocator"
+        )
+    ):
+        return False
     ssm_states = (
         getattr(mamba_cache, "temporal", None) if mamba_cache is not None else None
     )
@@ -521,39 +536,48 @@ class MambaAttnBackendBase(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
-        from sglang.kernels.jit.kda_replayssm_ppu import get_captured_graph_is_lazy
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            wait_pending_kda_commit,
-        )
-
-        dispatcher = getattr(self, "kernel_dispatcher", None)
-        is_dense_verify = _is_dense_target_verify(
-            forward_batch,
-            in_capture=in_capture,
-            topk=self.topk,
-            state_pool=getattr(self, "state_pool", None),
-            req_to_token_pool=self.req_to_token_pool,
-            verify_backend=(
-                getattr(dispatcher, "verify_backend", None)
-                if dispatcher is not None
-                else None
-            ),
-            device=self.device,
-            check_captured_graph=not in_capture,
-        )
-        captured_lazy = (
-            (not in_capture)
-            and is_dense_verify
-            and (
-                get_captured_graph_is_lazy(self.device, int(forward_batch.batch_size))
-                is True
+        if is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or _has_pending_kda_lazy_or_events()
+        ):
+            from sglang.kernels.jit.kda_replayssm_ppu import (
+                get_captured_graph_is_lazy,
             )
-        )
-        wait_pending_kda_commit(
-            self.device,
-            flush_lazy=not is_dense_verify,
-            mark_ring_mutated=captured_lazy,
-        )
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            dispatcher = getattr(self, "kernel_dispatcher", None)
+            is_dense_verify = _is_dense_target_verify(
+                forward_batch,
+                in_capture=in_capture,
+                topk=self.topk,
+                state_pool=getattr(self, "state_pool", None),
+                req_to_token_pool=self.req_to_token_pool,
+                verify_backend=(
+                    getattr(dispatcher, "verify_backend", None)
+                    if dispatcher is not None
+                    else None
+                ),
+                device=self.device,
+                check_captured_graph=not in_capture,
+            )
+            captured_lazy = (
+                (not in_capture)
+                and is_dense_verify
+                and (
+                    get_captured_graph_is_lazy(
+                        self.device, int(forward_batch.batch_size)
+                    )
+                    is True
+                )
+            )
+            wait_pending_kda_commit(
+                self.device,
+                flush_lazy=not is_dense_verify,
+                mark_ring_mutated=captured_lazy,
+            )
         self.forward_metadata = self._replay_metadata(
             forward_batch.batch_size,
             forward_batch.req_pool_indices,
@@ -569,25 +593,30 @@ class MambaAttnBackendBase(AttentionBackend):
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            wait_pending_kda_commit,
-        )
+        if is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or _has_pending_kda_lazy_or_events()
+        ):
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
 
-        dispatcher = getattr(self, "kernel_dispatcher", None)
-        is_dense_verify = _is_dense_target_verify(
-            forward_batch,
-            topk=self.topk,
-            state_pool=getattr(self, "state_pool", None),
-            req_to_token_pool=self.req_to_token_pool,
-            verify_backend=(
-                getattr(dispatcher, "verify_backend", None)
-                if dispatcher is not None
-                else None
-            ),
-            device=self.device,
-            check_captured_graph=False,
-        )
-        wait_pending_kda_commit(self.device, flush_lazy=not is_dense_verify)
+            dispatcher = getattr(self, "kernel_dispatcher", None)
+            is_dense_verify = _is_dense_target_verify(
+                forward_batch,
+                topk=self.topk,
+                state_pool=getattr(self, "state_pool", None),
+                req_to_token_pool=self.req_to_token_pool,
+                verify_backend=(
+                    getattr(dispatcher, "verify_backend", None)
+                    if dispatcher is not None
+                    else None
+                ),
+                device=self.device,
+                check_captured_graph=False,
+            )
+            wait_pending_kda_commit(self.device, flush_lazy=not is_dense_verify)
         self.forward_metadata = self._forward_metadata(forward_batch)
 
     def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
@@ -1532,8 +1561,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         dispatcher = getattr(linear_backend, "kernel_dispatcher", None)
         state_pool = getattr(linear_backend, "state_pool", None)
         req_pool = (
-            getattr(linear_backend, "req_to_token_pool", None)
-            or self.req_to_token_pool
+            getattr(linear_backend, "req_to_token_pool", None) or self.req_to_token_pool
         )
         return _is_dense_target_verify(
             forward_batch,
@@ -1556,30 +1584,37 @@ class HybridLinearAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
-        from sglang.kernels.jit.kda_replayssm_ppu import get_captured_graph_is_lazy
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            wait_pending_kda_commit,
-        )
-
-        is_dense_verify = self._linear_lazy_verify_eligible(
-            forward_batch,
-            in_capture=in_capture,
-            check_captured_graph=not in_capture,
-        )
-        lin_dev = getattr(self.linear_attn_backend, "device", None)
-        captured_lazy = (
-            (not in_capture)
-            and is_dense_verify
-            and (
-                get_captured_graph_is_lazy(lin_dev, int(forward_batch.batch_size))
-                is True
+        if is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or _has_pending_kda_lazy_or_events()
+        ):
+            from sglang.kernels.jit.kda_replayssm_ppu import (
+                get_captured_graph_is_lazy,
             )
-        )
-        wait_pending_kda_commit(
-            lin_dev,
-            flush_lazy=not is_dense_verify,
-            mark_ring_mutated=captured_lazy,
-        )
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            is_dense_verify = self._linear_lazy_verify_eligible(
+                forward_batch,
+                in_capture=in_capture,
+                check_captured_graph=not in_capture,
+            )
+            lin_dev = getattr(self.linear_attn_backend, "device", None)
+            captured_lazy = (
+                (not in_capture)
+                and is_dense_verify
+                and (
+                    get_captured_graph_is_lazy(lin_dev, int(forward_batch.batch_size))
+                    is True
+                )
+            )
+            wait_pending_kda_commit(
+                lin_dev,
+                flush_lazy=not is_dense_verify,
+                mark_ring_mutated=captured_lazy,
+            )
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
@@ -1643,6 +1678,22 @@ class HybridLinearAttnBackend(AttentionBackend):
     ) -> None:
         self.full_attn_backend.init_forward_metadata(forward_batch)
         if capture_metadata is not None:
+            if (
+                is_sail()
+                and torch.cuda.is_available()
+                and (
+                    envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+                    or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+                )
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                    wait_pending_kda_commit,
+                )
+
+                wait_pending_kda_commit(
+                    getattr(self.linear_attn_backend, "device", None), flush_lazy=True
+                )
             self.linear_attn_backend.refresh_prefill_graph_metadata(
                 capture_metadata, forward_batch
             )
@@ -1675,19 +1726,24 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            wait_pending_kda_commit,
-        )
+        if is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or _has_pending_kda_lazy_or_events()
+        ):
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
 
-        is_dense_verify = self._linear_lazy_verify_eligible(
-            forward_batch,
-            in_capture=False,
-            check_captured_graph=False,
-        )
-        wait_pending_kda_commit(
-            getattr(self.linear_attn_backend, "device", None),
-            flush_lazy=not is_dense_verify,
-        )
+            is_dense_verify = self._linear_lazy_verify_eligible(
+                forward_batch,
+                in_capture=False,
+                check_captured_graph=False,
+            )
+            wait_pending_kda_commit(
+                getattr(self.linear_attn_backend, "device", None),
+                flush_lazy=not is_dense_verify,
+            )
         if self._is_rewritten_idle(forward_batch):
             # Hybrid speculative DP rewrites IDLE to TARGET_VERIFY so linear
             # ReplaySSM can participate in synchronization. The empty rank has no
@@ -1710,34 +1766,53 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.full_attn_backend.get_indexer_metadata(layer_id, forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        from sglang.kernels.jit.kda_replayssm_ppu import clear_captured_graph_lazy_state
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            wait_pending_kda_commit,
-        )
-
-        linear_dev = getattr(self.linear_attn_backend, "device", None)
-        wait_pending_kda_commit(linear_dev, flush_lazy=True)
-        clear_captured_graph_lazy_state(linear_dev)
-        # Pre-allocate static lazy-commit tables before CUDA Graph capture so
-        # captured verify_tc_wy_kernel instances bind the exact static pointers.
-        mamba_pool = getattr(self.linear_attn_backend, "state_pool", None) or getattr(
-            self.req_to_token_pool, "mamba_pool", None
-        )
-        mamba_cache = getattr(mamba_pool, "mamba_cache", None)
-        native_correction = getattr(mamba_cache, "replayssm_correction", None)
-        if native_correction is not None:
+        if is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or _has_pending_kda_lazy_or_events()
+        ):
             from sglang.kernels.jit.kda_replayssm_ppu import (
-                can_use_fused_lazy_commit,
-                get_or_create_lazy_commit_table,
+                clear_captured_graph_lazy_state,
+            )
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
             )
 
-            ring_len = int(native_correction.shape[-2])
-            if can_use_fused_lazy_commit(
-                mamba_cache.temporal, native_correction, ring_len
-            ):
-                get_or_create_lazy_commit_table(
-                    mamba_cache.temporal, num_slots=mamba_cache.temporal.shape[1]
+            linear_dev = getattr(self.linear_attn_backend, "device", None)
+            wait_pending_kda_commit(linear_dev, flush_lazy=True)
+            clear_captured_graph_lazy_state(linear_dev)
+            # Pre-allocate static lazy-commit tables before CUDA Graph capture so
+            # captured verify_tc_wy_kernel instances bind the exact static pointers.
+            mamba_pool = getattr(
+                self.linear_attn_backend, "state_pool", None
+            ) or getattr(self.req_to_token_pool, "mamba_pool", None)
+            mamba_cache = getattr(mamba_pool, "mamba_cache", None)
+            native_correction = getattr(mamba_cache, "replayssm_correction", None)
+            req_state_slots = getattr(
+                getattr(self.req_to_token_pool, "state", None), "slots", None
+            )
+            is_unified_pool = bool(
+                getattr(mamba_pool, "_is_unified_mamba_pool", False)
+                or getattr(mamba_cache, "_is_unified_mamba_pool", False)
+                or (
+                    req_state_slots is not None
+                    and type(req_state_slots).__name__ == "UnifiedMambaSlotAllocator"
                 )
+            )
+            if native_correction is not None and not is_unified_pool:
+                from sglang.kernels.jit.kda_replayssm_ppu import (
+                    can_use_fused_lazy_commit,
+                    get_or_create_lazy_commit_table,
+                )
+
+                ring_len = int(native_correction.shape[-2])
+                if can_use_fused_lazy_commit(
+                    mamba_cache.temporal, native_correction, ring_len
+                ):
+                    get_or_create_lazy_commit_table(
+                        mamba_cache.temporal,
+                        num_slots=mamba_cache.temporal.shape[1],
+                    )
         for attn_backend in self.attn_backend_list:
             attn_backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
@@ -1791,7 +1866,15 @@ class HybridLinearAttnBackend(AttentionBackend):
             return self.full_attn_backend.forward_decode(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
             )
-        if not torch.cuda.is_current_stream_capturing():
+        if (
+            is_sail()
+            and torch.cuda.is_available()
+            and (
+                envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+                or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
                 wait_pending_kda_commit,
             )
@@ -1837,7 +1920,15 @@ class HybridLinearAttnBackend(AttentionBackend):
             return self.full_attn_backend.forward_extend(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
             )
-        if not torch.cuda.is_current_stream_capturing():
+        if (
+            is_sail()
+            and torch.cuda.is_available()
+            and (
+                envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+                or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
                 wait_pending_kda_commit,
             )

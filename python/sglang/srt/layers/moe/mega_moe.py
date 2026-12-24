@@ -188,19 +188,48 @@ mega_moe_mma_type = _mega_moe_mma_type
 
 
 @functools.lru_cache(maxsize=1)
+def _cached_phys_sms() -> int:
+    return int(torch.cuda.get_device_properties(device="cuda").multi_processor_count)
+
+
+def _is_sail_eplb_active() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        moe = get_exec().moe
+    except Exception:
+        return False
+    return bool(
+        getattr(moe, "enable_eplb", False) or getattr(moe, "enable_eplb_async", False)
+    )
+
+
 def _mega_moe_max_num_sms() -> Optional[int]:
-    if _is_sail and _device_sm == 80:
-        return None
-    if not _is_sail and _device_sm < 100:
+    if _is_sail:
+        eplb_reserved = (
+            max(envs.SGLANG_SAIL_MEGA_MOE_EPLB_RESERVED_SMS.get(), 0)
+            if _is_sail_eplb_active()
+            else 0
+        )
+        if _device_sm == 80:
+            if eplb_reserved <= 0:
+                return None
+            return max(2, _cached_phys_sms() - eplb_reserved)
+        reserved_num_sms = max(
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(),
+            eplb_reserved,
+            0,
+        )
+        return max(2, _cached_phys_sms() - reserved_num_sms)
+    if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
         return None
 
     # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
     # indexer reconfigure that process-wide, so reserving on top would compound.
-    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
     reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
-    return max(2, num_sms - reserved_num_sms)
+    return max(2, _cached_phys_sms() - reserved_num_sms)
 
 
 @contextmanager
@@ -213,8 +242,8 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
     current_num_sms = deep_gemm.get_num_sms()
     # Stay under an outer context's budget instead of claiming SMs back from it.
     target_num_sms = min(max_num_sms, current_num_sms)
-    # Round down: the clustered launch needs an even CTA count.
-    if not (_is_sail and _device_sm == 89):
+    # Round down: the clustered launch needs an even CTA count (not required on SAIL).
+    if not (_is_sail and _device_sm in (80, 89)):
         target_num_sms -= target_num_sms % 2
     if target_num_sms == current_num_sms:
         yield
@@ -817,30 +846,35 @@ def run_mega_routed_experts(
     global_num_tokens = _mega_moe_global_tokens_hint(buf)
     mega_kwargs = {"recipe": (1, 1, 32)}
     if _is_sail:
-        if _allow_int32_routed_ids():
-            _sail_mega_moe_pre_dispatch(
-                deep_gemm,
-                hidden_states.contiguous(),
-                topk_ids_in.contiguous(),
-                topk_weights_in.contiguous(),
-                buf,
-                num_tokens,
-                group_size=sail_group_size,
-                mma_type=ppu_mma_type,
-            )
-        else:
-            deep_gemm.mega_moe_pre_dispatch(
-                hidden_states.contiguous(),
-                topk_ids_in.contiguous(),
-                topk_weights_in.contiguous(),
-                buf.x,
-                buf.x_sf,
-                buf.topk_idx,
-                buf.topk_weights,
-                num_tokens=num_tokens,
-                group_size=sail_group_size,
-                mma_type=ppu_mma_type,
-            )
+        if not (
+            mma_type == "mxf4xmxf4"
+            and routing_in_buffer
+            and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+        ):
+            if _allow_int32_routed_ids():
+                _sail_mega_moe_pre_dispatch(
+                    deep_gemm,
+                    hidden_states.contiguous(),
+                    topk_ids_in.contiguous(),
+                    topk_weights_in.contiguous(),
+                    buf,
+                    num_tokens,
+                    group_size=sail_group_size,
+                    mma_type=ppu_mma_type,
+                )
+            else:
+                deep_gemm.mega_moe_pre_dispatch(
+                    hidden_states.contiguous(),
+                    topk_ids_in.contiguous(),
+                    topk_weights_in.contiguous(),
+                    buf.x,
+                    buf.x_sf,
+                    buf.topk_idx,
+                    buf.topk_weights,
+                    num_tokens=num_tokens,
+                    group_size=sail_group_size,
+                    mma_type=ppu_mma_type,
+                )
         if mma_type != "mxf4xmxf4":
             mega_kwargs = {}
     elif mma_type == "nvfp4xnvfp4":

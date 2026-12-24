@@ -2874,6 +2874,8 @@ class Envs:
     # Kimi-K3.1 / M890P opt-in optimization switches (all default False so stock
     # release/v1.0.0 behavior is unchanged unless explicitly enabled).
     # Dense W8A8 & fused KDA [f_a|b] / DFlash MLP quantization extensions:
+    SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA = EnvBool(False)
+    SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG = EnvBool(False)
     SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8 = EnvBool(False)
     SGLANG_SAIL_DFLASH_MLP_W8A8 = EnvBool(False)
     SGLANG_SAIL_DFLASH_FC_W8A8 = EnvBool(False)
@@ -2888,15 +2890,22 @@ class Envs:
     SGLANG_SAIL_FUSED_SITU_QUANT_FP8 = EnvBool(False)
     SGLANG_SAIL_KDA_SPLIT_QKV_CONV1D = EnvBool(False)
     SGLANG_SAIL_KDA_PREFILL_OVERLAP_FB = EnvBool(False)
+    SGLANG_SAIL_KDA_DECODE_OVERLAP = EnvBool(False)
     SGLANG_SAIL_ATTN_RES_CUDA_JIT = EnvBool(False)
     SGLANG_SAIL_K31_FUSE_O_PROJ_RS = EnvBool(False)
     SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M = EnvInt(960)
     SGLANG_SAIL_K31_O_PROJ_RS_SMALL_M_RESERVED_SMS = EnvInt(0)
+    SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_OVERLAP = EnvBool(False)
+    SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_LATE = EnvBool(False)
     SGLANG_SAIL_SHARED_GATE_UP_RESERVED_SMS = EnvInt(0)
     SGLANG_SAIL_DECODE_QUANT_BEFORE_AG = EnvBool(False)
     SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS = EnvInt(32)
     SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT = EnvBool(False)
     SGLANG_SAIL_MEGA_MOE_ALLOW_INT32_IDS = EnvBool(False)
+    SGLANG_SAIL_MEGA_MOE_EPLB_RESERVED_SMS = EnvInt(0)
+    SGLANG_SAIL_ULTRA_EP_PPU = EnvBool(False)
+    SGLANG_SAIL_ULTRA_EP_PPU_REDUNDANT_PER_RANK = EnvInt(16)
+    SGLANG_SAIL_ULTRA_EP_PPU_MIN_TOKENS_PER_RANK = EnvInt(512)
     # FlashKDA ReplaySSM TC-WY verify, zero-SMEM conv1d, lazy commit & gated norm:
     SGLANG_SAIL_KDA_VERIFY_TC_WY = EnvInt(0)
     SGLANG_SAIL_KDA_CONV1D_VERIFY = EnvBool(False)

@@ -17,15 +17,16 @@
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 namespace sglang::cp_fp8_allgather_ppu {
 
@@ -79,9 +80,7 @@ __device__ __forceinline__ uint16_t cvt_bf16x2_to_e4m3x2(uint32_t bf16x2_bits, f
   float val_b = __bfloat162float(pair.y) * scale_inv;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   uint16_t packed_fp8x2;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n"
-      : "=h"(packed_fp8x2)
-      : "f"(val_b), "f"(val_a));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(packed_fp8x2) : "f"(val_b), "f"(val_a));
   return packed_fp8x2;
 #else
   if (!isnan(val_a)) {
@@ -125,8 +124,7 @@ __device__ __forceinline__ uint32_t bf16x2_max(uint32_t a, uint32_t b) {
   __nv_bfloat162 ca = *reinterpret_cast<const __nv_bfloat162*>(&a);
   __nv_bfloat162 cb = *reinterpret_cast<const __nv_bfloat162*>(&b);
   __nv_bfloat162 res = __floats2bfloat162_rn(
-      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)),
-      fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
+      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)), fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
   return *reinterpret_cast<const uint32_t*>(&res);
 #endif
 }
@@ -297,15 +295,14 @@ __global__ __launch_bounds__(kPackThreads) void quant_fp8_pack_rows_kernel(
     __nv_bfloat162 max_bf2 = *reinterpret_cast<const __nv_bfloat162*>(&row_max_bits);
     const float row_max = fmaxf(__bfloat162float(max_bf2.x), __bfloat162float(max_bf2.y));
     const float scale = exact_div_e4m3_max_f32(row_max);
-    const float scale_inv = (scale == 0.0f) ? 0.0f : exact_rcp_f32(scale);
+    const float scale_inv = (scale >= 1.17549435e-38f) ? exact_rcp_f32(scale) : 0.0f;
 
     if constexpr (kRegResident) {
       if (has0) {
         st_u4(dst_row + static_cast<int64_t>(tid) * 16, quant_bf16x16_to_e4m3_u4(v0a, v0b, scale_inv));
       }
       if (has1) {
-        st_u4(dst_row + (static_cast<int64_t>(tid) + kPackThreads) * 16,
-              quant_bf16x16_to_e4m3_u4(v1a, v1b, scale_inv));
+        st_u4(dst_row + (static_cast<int64_t>(tid) + kPackThreads) * 16, quant_bf16x16_to_e4m3_u4(v1a, v1b, scale_inv));
       }
     } else {
       for (int64_t i = tid; i < num_u4_fp8; i += kPackThreads) {
@@ -343,8 +340,7 @@ __global__ __launch_bounds__(kPackThreads) void unpack_interleave_fp8_rows_kerne
   const int64_t packed_row_bytes = hidden_dim + kScalePadBytes;
   const int64_t num_u4 = hidden_dim >> 4;  // 16 FP8 bytes per uint4
 
-  for (int64_t t = static_cast<int64_t>(blockIdx.x); t < output_rows;
-       t += static_cast<int64_t>(gridDim.x)) {
+  for (int64_t t = static_cast<int64_t>(blockIdx.x); t < output_rows; t += static_cast<int64_t>(gridDim.x)) {
     int64_t src_row;
     if constexpr (kHasGatherIndex) {
       src_row = static_cast<int64_t>(gather_index[t]);
@@ -393,52 +389,56 @@ void quant_pack(
     int64_t physical_rank_len) {
   using namespace host;
 
-  RuntimeCheck(input.ndim() == 2 && packed_out.ndim() == 2,
-               "cp_fp8_allgather_ppu::quant_pack requires 2D tensors");
-  RuntimeCheck(input.dtype().code == kDLBfloat && input.dtype().bits == 16 && input.dtype().lanes == 1 &&
-                   packed_out.dtype().code == kDLBfloat && packed_out.dtype().bits == 16 &&
-                   packed_out.dtype().lanes == 1,
-               "cp_fp8_allgather_ppu::quant_pack requires scalar bfloat16 tensors");
+  RuntimeCheck(input.ndim() == 2 && packed_out.ndim() == 2, "cp_fp8_allgather_ppu::quant_pack requires 2D tensors");
+  RuntimeCheck(
+      input.dtype().code == kDLBfloat && input.dtype().bits == 16 && input.dtype().lanes == 1 &&
+          packed_out.dtype().code == kDLBfloat && packed_out.dtype().bits == 16 && packed_out.dtype().lanes == 1,
+      "cp_fp8_allgather_ppu::quant_pack requires scalar bfloat16 tensors");
   const auto dev = input.device();
-  RuntimeCheck(dev.device_type == kDLCUDA && packed_out.device().device_type == kDLCUDA &&
-                   packed_out.device().device_id == dev.device_id,
-               "cp_fp8_allgather_ppu::quant_pack requires tensors on the same CUDA device");
-  RuntimeCheck(physical_rank_len >= 0,
-               "cp_fp8_allgather_ppu::quant_pack physical_rank_len must be >= 0");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && packed_out.device().device_type == kDLCUDA &&
+          packed_out.device().device_id == dev.device_id,
+      "cp_fp8_allgather_ppu::quant_pack requires tensors on the same CUDA device");
+  RuntimeCheck(physical_rank_len >= 0, "cp_fp8_allgather_ppu::quant_pack physical_rank_len must be >= 0");
   const int64_t hidden_dim = input.size(1);
-  RuntimeCheck(hidden_dim > 0 && hidden_dim <= INT64_MAX - kScalePadBytes && (hidden_dim % 16) == 0,
-               "cp_fp8_allgather_ppu::quant_pack requires hidden_dim % 16 == 0");
+  RuntimeCheck(
+      hidden_dim > 0 && hidden_dim <= INT64_MAX - kScalePadBytes && (hidden_dim % 16) == 0,
+      "cp_fp8_allgather_ppu::quant_pack requires hidden_dim % 16 == 0");
   const uint64_t row_out_bytes = static_cast<uint64_t>(hidden_dim) + static_cast<uint64_t>(kScalePadBytes);
   const int64_t in_stride0 = input.stride(0);
-  RuntimeCheck(input.stride(1) == 1 && in_stride0 >= 0 && (in_stride0 % 8) == 0,
-               "cp_fp8_allgather_ppu::quant_pack requires contiguous inner dim and non-negative 16B-aligned row stride");
-  RuntimeCheck(packed_out.size(0) == physical_rank_len &&
-                   packed_out.size(1) >= 0 &&
-                   static_cast<uint64_t>(packed_out.size(1)) == (row_out_bytes >> 1) &&
-                   packed_out.is_contiguous(),
-               "cp_fp8_allgather_ppu::quant_pack packed_out shape mismatch");
-  RuntimeCheck(local_logical_len >= 0 && local_logical_len <= input.size(0) &&
-                   local_logical_len <= physical_rank_len,
-               "cp_fp8_allgather_ppu::quant_pack local_logical_len out of bounds");
+  RuntimeCheck(
+      input.stride(1) == 1 && in_stride0 >= 0 && (in_stride0 % 8) == 0,
+      "cp_fp8_allgather_ppu::quant_pack requires contiguous inner dim and non-negative 16B-aligned row stride");
+  RuntimeCheck(
+      packed_out.size(0) == physical_rank_len && packed_out.size(1) >= 0 &&
+          static_cast<uint64_t>(packed_out.size(1)) == (row_out_bytes >> 1) && packed_out.is_contiguous(),
+      "cp_fp8_allgather_ppu::quant_pack packed_out shape mismatch");
+  RuntimeCheck(
+      local_logical_len >= 0 && local_logical_len <= input.size(0) && local_logical_len <= physical_rank_len,
+      "cp_fp8_allgather_ppu::quant_pack local_logical_len out of bounds");
   if (physical_rank_len == 0) return;
 
   const void* in_ptr = input.data_ptr();
   void* out_ptr = packed_out.data_ptr();
-  RuntimeCheck((local_logical_len == 0 || in_ptr != nullptr) && out_ptr != nullptr &&
-                   (local_logical_len == 0 || (reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u),
-               "cp_fp8_allgather_ppu::quant_pack requires non-null 16B-aligned input and packed_out pointers");
+  RuntimeCheck(
+      (local_logical_len == 0 || in_ptr != nullptr) && out_ptr != nullptr &&
+          (local_logical_len == 0 || (reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u),
+      "cp_fp8_allgather_ppu::quant_pack requires non-null 16B-aligned input and packed_out pointers");
   if (local_logical_len > 0) {
-    RuntimeCheck(local_logical_len <= 1 || in_stride0 <= (INT64_MAX - hidden_dim) / (local_logical_len - 1),
-                 "cp_fp8_allgather_ppu::quant_pack input stride overflow");
+    RuntimeCheck(
+        local_logical_len <= 1 || in_stride0 <= (INT64_MAX - hidden_dim) / (local_logical_len - 1),
+        "cp_fp8_allgather_ppu::quant_pack input stride overflow");
     const int64_t in_elem_span = (local_logical_len > 1 ? (local_logical_len - 1) * in_stride0 : 0) + hidden_dim;
-    RuntimeCheck(static_cast<uint64_t>(in_elem_span) <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(__nv_bfloat16)) &&
-                     static_cast<uint64_t>(physical_rank_len) <= (static_cast<uint64_t>(UINTPTR_MAX) / row_out_bytes),
-                 "cp_fp8_allgather_ppu::quant_pack byte span overflow");
+    RuntimeCheck(
+        static_cast<uint64_t>(in_elem_span) <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(__nv_bfloat16)) &&
+            static_cast<uint64_t>(physical_rank_len) <= (static_cast<uint64_t>(UINTPTR_MAX) / row_out_bytes),
+        "cp_fp8_allgather_ppu::quant_pack byte span overflow");
     const size_t in_bytes = static_cast<size_t>(in_elem_span) * sizeof(__nv_bfloat16);
     const size_t out_bytes = static_cast<size_t>(static_cast<uint64_t>(physical_rank_len) * row_out_bytes);
-    RuntimeCheck(!ranges_overlap(out_ptr, out_bytes, in_ptr, in_bytes),
-                 "cp_fp8_allgather_ppu::quant_pack input and packed_out must not alias");
+    RuntimeCheck(
+        !ranges_overlap(out_ptr, out_bytes, in_ptr, in_bytes),
+        "cp_fp8_allgather_ppu::quant_pack input and packed_out must not alias");
   }
   const uint32_t grid = static_cast<uint32_t>(physical_rank_len < kMaxGridX ? physical_rank_len : kMaxGridX);
   if (hidden_dim <= kRegResidentMaxHidden) {
@@ -472,39 +472,45 @@ void unpack_interleave(
     bool has_gather_index) {
   using namespace host;
 
-  RuntimeCheck(gathered_packed.ndim() == 2 && output_q.ndim() == 2 &&
-                   (output_s.ndim() == 1 || (output_s.ndim() == 2 && output_s.size(1) == 1)),
-               "cp_fp8_allgather_ppu::unpack_interleave unexpected tensor rank");
+  RuntimeCheck(
+      gathered_packed.ndim() == 2 && output_q.ndim() == 2 &&
+          (output_s.ndim() == 1 || (output_s.ndim() == 2 && output_s.size(1) == 1)),
+      "cp_fp8_allgather_ppu::unpack_interleave unexpected tensor rank");
   const int64_t output_rows = output_q.size(0);
   if (output_rows <= 0) return;
 
   const int64_t hidden_dim = output_q.size(1);
   const int64_t input_rows = gathered_packed.size(0);
-  RuntimeCheck(hidden_dim > 0 && (hidden_dim % 16) == 0,
-               "cp_fp8_allgather_ppu::unpack_interleave requires hidden_dim % 16 == 0");
-  RuntimeCheck(gathered_packed.dtype().bits == 16 && output_q.dtype().bits == 8 &&
-                   output_s.dtype().code == kDLFloat && output_s.dtype().bits == 32,
-               "cp_fp8_allgather_ppu::unpack_interleave unexpected tensor dtype");
-  RuntimeCheck(gathered_packed.is_contiguous() && output_q.is_contiguous() && output_s.is_contiguous(),
-               "cp_fp8_allgather_ppu::unpack_interleave requires contiguous tensors");
-  RuntimeCheck(output_s.size(0) == output_rows,
-               "cp_fp8_allgather_ppu::unpack_interleave output_s length mismatch");
-  RuntimeCheck(((reinterpret_cast<uintptr_t>(gathered_packed.data_ptr()) % 16u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 16u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(output_s.data_ptr()) % 4u) == 0u),
-               "cp_fp8_allgather_ppu::unpack_interleave requires 16B-aligned payload and 4B-aligned scales");
-  RuntimeCheck(gathered_packed.size(1) * 2 == hidden_dim + kScalePadBytes,
-               "cp_fp8_allgather_ppu::unpack_interleave gathered_packed width mismatch");
-  RuntimeCheck(cp_size > 0 && cp_size <= static_cast<int64_t>(UINT32_MAX) && rank_rows > 0,
-               "cp_fp8_allgather_ppu::unpack_interleave invalid cp_size/rank_rows");
+  RuntimeCheck(
+      hidden_dim > 0 && (hidden_dim % 16) == 0,
+      "cp_fp8_allgather_ppu::unpack_interleave requires hidden_dim % 16 == 0");
+  RuntimeCheck(
+      gathered_packed.dtype().bits == 16 && output_q.dtype().bits == 8 && output_s.dtype().code == kDLFloat &&
+          output_s.dtype().bits == 32,
+      "cp_fp8_allgather_ppu::unpack_interleave unexpected tensor dtype");
+  RuntimeCheck(
+      gathered_packed.is_contiguous() && output_q.is_contiguous() && output_s.is_contiguous(),
+      "cp_fp8_allgather_ppu::unpack_interleave requires contiguous tensors");
+  RuntimeCheck(output_s.size(0) == output_rows, "cp_fp8_allgather_ppu::unpack_interleave output_s length mismatch");
+  RuntimeCheck(
+      ((reinterpret_cast<uintptr_t>(gathered_packed.data_ptr()) % 16u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 16u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(output_s.data_ptr()) % 4u) == 0u),
+      "cp_fp8_allgather_ppu::unpack_interleave requires 16B-aligned payload and 4B-aligned scales");
+  RuntimeCheck(
+      gathered_packed.size(1) * 2 == hidden_dim + kScalePadBytes,
+      "cp_fp8_allgather_ppu::unpack_interleave gathered_packed width mismatch");
+  RuntimeCheck(
+      cp_size > 0 && cp_size <= static_cast<int64_t>(UINT32_MAX) && rank_rows > 0,
+      "cp_fp8_allgather_ppu::unpack_interleave invalid cp_size/rank_rows");
 
   const uint32_t grid = static_cast<uint32_t>(output_rows < kMaxGridX ? output_rows : kMaxGridX);
   const auto dev = gathered_packed.device();
-  RuntimeCheck(dev.device_type == kDLCUDA && output_q.device().device_type == kDLCUDA &&
-                   output_s.device().device_type == kDLCUDA &&
-                   output_q.device().device_id == dev.device_id &&
-                   output_s.device().device_id == dev.device_id,
-               "cp_fp8_allgather_ppu::unpack_interleave requires tensors on the same CUDA device");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && output_q.device().device_type == kDLCUDA &&
+          output_s.device().device_type == kDLCUDA && output_q.device().device_id == dev.device_id &&
+          output_s.device().device_id == dev.device_id,
+      "cp_fp8_allgather_ppu::unpack_interleave requires tensors on the same CUDA device");
   const uint32_t cp_u32 = static_cast<uint32_t>(cp_size);
   const bool cp_pow2 = (cp_u32 & (cp_u32 - 1u)) == 0u;
   const uint32_t cp_shift = cp_pow2 ? static_cast<uint32_t>(__builtin_ctz(cp_u32)) : 0u;
@@ -532,16 +538,18 @@ void unpack_interleave(
   };
 
   if (!has_gather_index) {
-    if (cp_pow2) launch(std::false_type{}, std::true_type{}, int64_t{});
-    else launch(std::false_type{}, std::false_type{}, int64_t{});
+    if (cp_pow2)
+      launch(std::false_type{}, std::true_type{}, int64_t{});
+    else
+      launch(std::false_type{}, std::false_type{}, int64_t{});
   } else {
-    RuntimeCheck(gather_index.device().device_type == kDLCUDA &&
-                     gather_index.device().device_id == dev.device_id,
-                 "cp_fp8_allgather_ppu::unpack_interleave gather_index must reside on the same CUDA device");
-    RuntimeCheck(gather_index.ndim() == 1 && gather_index.size(0) >= output_rows &&
-                     gather_index.is_contiguous() && gather_index.dtype().code == kDLInt &&
-                     (gather_index.dtype().bits == 32 || gather_index.dtype().bits == 64),
-                 "cp_fp8_allgather_ppu::unpack_interleave invalid gather_index shape/dtype/contiguity");
+    RuntimeCheck(
+        gather_index.device().device_type == kDLCUDA && gather_index.device().device_id == dev.device_id,
+        "cp_fp8_allgather_ppu::unpack_interleave gather_index must reside on the same CUDA device");
+    RuntimeCheck(
+        gather_index.ndim() == 1 && gather_index.size(0) >= output_rows && gather_index.is_contiguous() &&
+            gather_index.dtype().code == kDLInt && (gather_index.dtype().bits == 32 || gather_index.dtype().bits == 64),
+        "cp_fp8_allgather_ppu::unpack_interleave invalid gather_index shape/dtype/contiguity");
     if (gather_index.dtype().bits == 32) {
       launch(std::true_type{}, std::false_type{}, int32_t{});
     } else {
@@ -639,8 +647,9 @@ void interleave_fa_beta(
     int64_t rank_rows) {
   using namespace host;
 
-  RuntimeCheck(fa_in.ndim() == 2 && beta_in.ndim() == 2 && fa_out.ndim() == 2 && beta_out.ndim() == 2,
-               "cp_fp8_allgather_ppu::interleave_fa_beta requires 2D tensors");
+  RuntimeCheck(
+      fa_in.ndim() == 2 && beta_in.ndim() == 2 && fa_out.ndim() == 2 && beta_out.ndim() == 2,
+      "cp_fp8_allgather_ppu::interleave_fa_beta requires 2D tensors");
   const int64_t output_rows = fa_out.size(0);
   if (output_rows <= 0) return;
 
@@ -648,26 +657,27 @@ void interleave_fa_beta(
   const int64_t fa_dim = fa_in.size(1);
   const int64_t beta_dim = beta_in.size(1);
   const auto dev = fa_in.device();
-  RuntimeCheck(dev.device_type == kDLCUDA && beta_in.device().device_type == kDLCUDA &&
-                   fa_out.device().device_type == kDLCUDA && beta_out.device().device_type == kDLCUDA &&
-                   beta_in.device().device_id == dev.device_id &&
-                   fa_out.device().device_id == dev.device_id &&
-                   beta_out.device().device_id == dev.device_id,
-               "cp_fp8_allgather_ppu::interleave_fa_beta requires tensors on the same CUDA device");
-  RuntimeCheck(fa_in.dtype().code == kDLBfloat && fa_in.dtype().bits == 16 &&
-                   beta_in.dtype().code == kDLBfloat && beta_in.dtype().bits == 16 &&
-                   fa_out.dtype().code == kDLBfloat && fa_out.dtype().bits == 16 &&
-                   beta_out.dtype().code == kDLBfloat && beta_out.dtype().bits == 16,
-               "cp_fp8_allgather_ppu::interleave_fa_beta requires bfloat16 tensors");
-  RuntimeCheck(beta_in.size(0) == input_rows && beta_out.size(0) == output_rows &&
-                   fa_out.size(1) == fa_dim && beta_out.size(1) == beta_dim,
-               "cp_fp8_allgather_ppu::interleave_fa_beta shape mismatch");
-  RuntimeCheck(fa_in.stride(1) == 1 && beta_in.stride(1) == 1 &&
-                   fa_out.is_contiguous() && beta_out.is_contiguous(),
-               "cp_fp8_allgather_ppu::interleave_fa_beta requires inner-contiguous inputs and contiguous outputs");
-  RuntimeCheck(cp_size > 0 && cp_size <= static_cast<int64_t>(UINT32_MAX) &&
-                   rank_rows > 0 && output_rows <= static_cast<int64_t>(UINT32_MAX),
-               "cp_fp8_allgather_ppu::interleave_fa_beta invalid cp_size/rank_rows/output_rows");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && beta_in.device().device_type == kDLCUDA && fa_out.device().device_type == kDLCUDA &&
+          beta_out.device().device_type == kDLCUDA && beta_in.device().device_id == dev.device_id &&
+          fa_out.device().device_id == dev.device_id && beta_out.device().device_id == dev.device_id,
+      "cp_fp8_allgather_ppu::interleave_fa_beta requires tensors on the same CUDA device");
+  RuntimeCheck(
+      fa_in.dtype().code == kDLBfloat && fa_in.dtype().bits == 16 && beta_in.dtype().code == kDLBfloat &&
+          beta_in.dtype().bits == 16 && fa_out.dtype().code == kDLBfloat && fa_out.dtype().bits == 16 &&
+          beta_out.dtype().code == kDLBfloat && beta_out.dtype().bits == 16,
+      "cp_fp8_allgather_ppu::interleave_fa_beta requires bfloat16 tensors");
+  RuntimeCheck(
+      beta_in.size(0) == input_rows && beta_out.size(0) == output_rows && fa_out.size(1) == fa_dim &&
+          beta_out.size(1) == beta_dim,
+      "cp_fp8_allgather_ppu::interleave_fa_beta shape mismatch");
+  RuntimeCheck(
+      fa_in.stride(1) == 1 && beta_in.stride(1) == 1 && fa_out.is_contiguous() && beta_out.is_contiguous(),
+      "cp_fp8_allgather_ppu::interleave_fa_beta requires inner-contiguous inputs and contiguous outputs");
+  RuntimeCheck(
+      cp_size > 0 && cp_size <= static_cast<int64_t>(UINT32_MAX) && rank_rows > 0 &&
+          output_rows <= static_cast<int64_t>(UINT32_MAX),
+      "cp_fp8_allgather_ppu::interleave_fa_beta invalid cp_size/rank_rows/output_rows");
 
   const uint32_t cp_u32 = static_cast<uint32_t>(cp_size);
   const bool cp_pow2 = (cp_u32 & (cp_u32 - 1u)) == 0u;
@@ -675,10 +685,9 @@ void interleave_fa_beta(
   const uint32_t cp_mask = cp_pow2 ? (cp_u32 - 1u) : 0u;
   const FastDivMod32 cp_fm = FastDivMod32::make(cp_u32);
 
-  const bool fa_vec16 =
-      (fa_dim % 8 == 0) && (fa_in.stride(0) % 8 == 0) &&
-      ((reinterpret_cast<uintptr_t>(fa_in.data_ptr()) % 16u) == 0u) &&
-      ((reinterpret_cast<uintptr_t>(fa_out.data_ptr()) % 16u) == 0u);
+  const bool fa_vec16 = (fa_dim % 8 == 0) && (fa_in.stride(0) % 8 == 0) &&
+                        ((reinterpret_cast<uintptr_t>(fa_in.data_ptr()) % 16u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(fa_out.data_ptr()) % 16u) == 0u);
 
   const uint32_t grid = static_cast<uint32_t>((output_rows + 15) / 16);
 
@@ -704,11 +713,15 @@ void interleave_fa_beta(
   };
 
   if (cp_pow2) {
-    if (fa_vec16) launch(std::true_type{}, std::true_type{});
-    else launch(std::true_type{}, std::false_type{});
+    if (fa_vec16)
+      launch(std::true_type{}, std::true_type{});
+    else
+      launch(std::true_type{}, std::false_type{});
   } else {
-    if (fa_vec16) launch(std::false_type{}, std::true_type{});
-    else launch(std::false_type{}, std::false_type{});
+    if (fa_vec16)
+      launch(std::false_type{}, std::true_type{});
+    else
+      launch(std::false_type{}, std::false_type{});
   }
 }
 

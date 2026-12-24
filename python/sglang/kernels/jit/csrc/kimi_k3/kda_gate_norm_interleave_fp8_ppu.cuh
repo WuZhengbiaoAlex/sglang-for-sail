@@ -21,15 +21,17 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <type_traits>
 
 namespace sglang::kda_gate_norm_interleave_fp8_ppu {
@@ -65,9 +67,8 @@ struct FastDivMod32 {
     fm.is_pow2 = 0u;
     const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(divisor - 1u));
     // Overflow-free Granlund-Montgomery multiplier: avoids UB from 1ULL << (32+l) when l == 32.
-    const uint64_t rem = (l == 32u)
-        ? (0x100000000ULL - static_cast<uint64_t>(divisor))
-        : ((1ULL << l) - static_cast<uint64_t>(divisor));
+    const uint64_t rem =
+        (l == 32u) ? (0x100000000ULL - static_cast<uint64_t>(divisor)) : ((1ULL << l) - static_cast<uint64_t>(divisor));
     const uint64_t m = ((rem << 32) / static_cast<uint64_t>(divisor)) + 1ULL;
     fm.mul = static_cast<uint32_t>(m);
     fm.shift = l;
@@ -113,8 +114,7 @@ struct InterleaveLayout32 {
 };
 
 template <bool kHier, bool kPow2Fast>
-__device__ __forceinline__ uint32_t invert_dst_to_src(
-    uint32_t dst_row, const InterleaveLayout32& L, uint32_t& rm_row) {
+__device__ __forceinline__ uint32_t invert_dst_to_src(uint32_t dst_row, const InterleaveLayout32& L, uint32_t& rm_row) {
   if constexpr (!kHier) {
     rm_row = dst_row;
     if constexpr (kPow2Fast) {
@@ -166,8 +166,8 @@ __device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2(float val_a, float val_b
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(packed) : "f"(val_b), "f"(val_a));
   return packed;
 #else
-  val_a = fmaxf(fminf(val_a, kFp8E4M3Max), -kFp8E4M3Max);
-  val_b = fmaxf(fminf(val_b, kFp8E4M3Max), -kFp8E4M3Max);
+  if (!isnan(val_a)) val_a = fmaxf(fminf(val_a, kFp8E4M3Max), -kFp8E4M3Max);
+  if (!isnan(val_b)) val_b = fmaxf(fminf(val_b, kFp8E4M3Max), -kFp8E4M3Max);
   __nv_fp8_e4m3 fa(val_a);
   __nv_fp8_e4m3 fb(val_b);
   uint8_t ba = *reinterpret_cast<const uint8_t*>(&fa);
@@ -182,7 +182,8 @@ __device__ __forceinline__ uint32_t pack_bf16x2_bits(float a, float b) {
 }
 
 __device__ __forceinline__ uint32_t bf16x2_abs_max_update(uint32_t max_bits, uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if (defined(__HGGC_ARCH__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900)
   uint32_t abs_bits;
   asm("abs.bf16x2 %0, %1;\n" : "=r"(abs_bits) : "r"(v));
   asm("max.bf16x2 %0, %1, %2;\n" : "=r"(max_bits) : "r"(max_bits), "r"(abs_bits));
@@ -198,7 +199,8 @@ __device__ __forceinline__ uint32_t bf16x2_abs_max_update(uint32_t max_bits, uin
 }
 
 __device__ __forceinline__ uint32_t bf16x2_max(uint32_t a, uint32_t b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if (defined(__HGGC_ARCH__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900)
   uint32_t out;
   asm("max.bf16x2 %0, %1, %2;\n" : "=r"(out) : "r"(a), "r"(b));
   return out;
@@ -206,8 +208,7 @@ __device__ __forceinline__ uint32_t bf16x2_max(uint32_t a, uint32_t b) {
   __nv_bfloat162 ca = *reinterpret_cast<const __nv_bfloat162*>(&a);
   __nv_bfloat162 cb = *reinterpret_cast<const __nv_bfloat162*>(&b);
   __nv_bfloat162 res = __floats2bfloat162_rn(
-      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)),
-      fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
+      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)), fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
   return *reinterpret_cast<const uint32_t*>(&res);
 #endif
 }
@@ -304,8 +305,8 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
   for (uint32_t dst_row = warp_global_id; dst_row < layout.gathered_rows; dst_row += total_warps) {
     uint32_t rm_row = dst_row;
     const uint32_t src_t = invert_dst_to_src<kHier, kPow2Fast>(dst_row, layout, rm_row);
-    uint8_t* dst_base = out_q_ptr + static_cast<int64_t>(dst_row) * kHiddenDim +
-                        static_cast<int64_t>(sub_h) * kHeadDim + d;
+    uint8_t* dst_base =
+        out_q_ptr + static_cast<int64_t>(dst_row) * kHiddenDim + static_cast<int64_t>(sub_h) * kHeadDim + d;
 
     if (src_t >= layout.num_tokens) {
       const uint2 z = make_uint2(0u, 0u);
@@ -318,20 +319,18 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
     }
 
     const uint32_t g_row = layout.g_rank_major ? rm_row : src_t;
-    const __nv_bfloat16* x_base = x_ptr + static_cast<int64_t>(src_t) * x_row_stride +
-                                  static_cast<int64_t>(sub_h) * x_head_stride + d;
-    const __nv_bfloat16* g_base = g_ptr + static_cast<int64_t>(g_row) * g_row_stride +
-                                  static_cast<int64_t>(sub_h) * g_head_stride + d;
+    const __nv_bfloat16* x_base =
+        x_ptr + static_cast<int64_t>(src_t) * x_row_stride + static_cast<int64_t>(sub_h) * x_head_stride + d;
+    const __nv_bfloat16* g_base =
+        g_ptr + static_cast<int64_t>(g_row) * g_row_stride + static_cast<int64_t>(sub_h) * g_head_stride + d;
 
     uint4 y_bf[kHeadPairs];
     uint32_t max_bits = 0u;
 
 #pragma unroll
     for (int hp = 0; hp < kHeadPairs; ++hp) {
-      const uint4 x_raw = *reinterpret_cast<const uint4*>(
-          x_base + static_cast<int64_t>(hp * 2) * x_head_stride);
-      const uint4 g_raw = *reinterpret_cast<const uint4*>(
-          g_base + static_cast<int64_t>(hp * 2) * g_head_stride);
+      const uint4 x_raw = *reinterpret_cast<const uint4*>(x_base + static_cast<int64_t>(hp * 2) * x_head_stride);
+      const uint4 g_raw = *reinterpret_cast<const uint4*>(g_base + static_cast<int64_t>(hp * 2) * g_head_stride);
 
       const __nv_bfloat162 xp0 = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.x);
       const __nv_bfloat162 xp1 = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.y);
@@ -347,8 +346,7 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
       const float x6 = __bfloat162float(xp3.x);
       const float x7 = __bfloat162float(xp3.y);
 
-      float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                 x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+      float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
       sq += __shfl_xor_sync(0xffffffffu, sq, 8);
       sq += __shfl_xor_sync(0xffffffffu, sq, 4);
       sq += __shfl_xor_sync(0xffffffffu, sq, 2);
@@ -397,14 +395,10 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
       const __nv_bfloat162 p2 = *reinterpret_cast<const __nv_bfloat162*>(&yb.z);
       const __nv_bfloat162 p3 = *reinterpret_cast<const __nv_bfloat162*>(&yb.w);
 
-      const uint16_t q0 = cvt_f32x2_to_e4m3x2(__bfloat162float(p0.x) * inv_scale,
-                                              __bfloat162float(p0.y) * inv_scale);
-      const uint16_t q1 = cvt_f32x2_to_e4m3x2(__bfloat162float(p1.x) * inv_scale,
-                                              __bfloat162float(p1.y) * inv_scale);
-      const uint16_t q2 = cvt_f32x2_to_e4m3x2(__bfloat162float(p2.x) * inv_scale,
-                                              __bfloat162float(p2.y) * inv_scale);
-      const uint16_t q3 = cvt_f32x2_to_e4m3x2(__bfloat162float(p3.x) * inv_scale,
-                                              __bfloat162float(p3.y) * inv_scale);
+      const uint16_t q0 = cvt_f32x2_to_e4m3x2(__bfloat162float(p0.x) * inv_scale, __bfloat162float(p0.y) * inv_scale);
+      const uint16_t q1 = cvt_f32x2_to_e4m3x2(__bfloat162float(p1.x) * inv_scale, __bfloat162float(p1.y) * inv_scale);
+      const uint16_t q2 = cvt_f32x2_to_e4m3x2(__bfloat162float(p2.x) * inv_scale, __bfloat162float(p2.y) * inv_scale);
+      const uint16_t q3 = cvt_f32x2_to_e4m3x2(__bfloat162float(p3.x) * inv_scale, __bfloat162float(p3.y) * inv_scale);
 
       uint2 packed_out;
       packed_out.x = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
@@ -465,10 +459,8 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
 
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) {
-      const uint2 x_raw = *reinterpret_cast<const uint2*>(
-          x_base + static_cast<int64_t>(h) * x_head_stride);
-      const uint2 g_raw = *reinterpret_cast<const uint2*>(
-          g_base + static_cast<int64_t>(h) * g_head_stride);
+      const uint2 x_raw = *reinterpret_cast<const uint2*>(x_base + static_cast<int64_t>(h) * x_head_stride);
+      const uint2 g_raw = *reinterpret_cast<const uint2*>(g_base + static_cast<int64_t>(h) * g_head_stride);
 
       const __nv_bfloat162 xp0 = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.x);
       const __nv_bfloat162 xp1 = *reinterpret_cast<const __nv_bfloat162*>(&x_raw.y);
@@ -512,10 +504,8 @@ __global__ __launch_bounds__(kWarpsPerCTA * 32) void kda_gate_norm_interleave_fp
       const uint2 yb = y_bf[h];
       const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&yb.x);
       const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&yb.y);
-      const uint16_t q0 = cvt_f32x2_to_e4m3x2(__bfloat162float(p0.x) * inv_scale,
-                                              __bfloat162float(p0.y) * inv_scale);
-      const uint16_t q1 = cvt_f32x2_to_e4m3x2(__bfloat162float(p1.x) * inv_scale,
-                                              __bfloat162float(p1.y) * inv_scale);
+      const uint16_t q0 = cvt_f32x2_to_e4m3x2(__bfloat162float(p0.x) * inv_scale, __bfloat162float(p0.y) * inv_scale);
+      const uint16_t q1 = cvt_f32x2_to_e4m3x2(__bfloat162float(p1.x) * inv_scale, __bfloat162float(p1.y) * inv_scale);
       *reinterpret_cast<uint32_t*>(dst_base + static_cast<int64_t>(h) * kHeadDim) =
           static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
     }
@@ -542,19 +532,20 @@ void kda_gate_norm_interleave_fp8(
     bool g_rank_major) {
   using namespace host;
 
-  RuntimeCheck(x.ndim() == 3 && gate.ndim() == 3 && weight.ndim() == 1 &&
-                   out_q.ndim() == 2 && out_s.ndim() == 2,
-               "kda_gate_norm_interleave_fp8 invalid tensor ranks");
+  RuntimeCheck(
+      x.ndim() == 3 && gate.ndim() == 3 && weight.ndim() == 1 && out_q.ndim() == 2 && out_s.ndim() == 2,
+      "kda_gate_norm_interleave_fp8 invalid tensor ranks");
   const auto dev = x.device();
-  RuntimeCheck(dev.device_type == kDLCUDA &&
-                   gate.device().device_type == kDLCUDA && gate.device().device_id == dev.device_id &&
-                   weight.device().device_type == kDLCUDA && weight.device().device_id == dev.device_id &&
-                   out_q.device().device_type == kDLCUDA && out_q.device().device_id == dev.device_id &&
-                   out_s.device().device_type == kDLCUDA && out_s.device().device_id == dev.device_id,
-               "kda_gate_norm_interleave_fp8 all tensors must be on the same CUDA device");
-  RuntimeCheck(is_type<bf16_t>(x.dtype()) && is_type<bf16_t>(gate.dtype()) &&
-                   out_q.dtype().bits == 8 && is_type<float>(out_s.dtype()),
-               "kda_gate_norm_interleave_fp8 invalid input/output dtypes");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && gate.device().device_type == kDLCUDA && gate.device().device_id == dev.device_id &&
+          weight.device().device_type == kDLCUDA && weight.device().device_id == dev.device_id &&
+          out_q.device().device_type == kDLCUDA && out_q.device().device_id == dev.device_id &&
+          out_s.device().device_type == kDLCUDA && out_s.device().device_id == dev.device_id,
+      "kda_gate_norm_interleave_fp8 all tensors must be on the same CUDA device");
+  RuntimeCheck(
+      is_type<bf16_t>(x.dtype()) && is_type<bf16_t>(gate.dtype()) && out_q.dtype().bits == 8 &&
+          is_type<float>(out_s.dtype()),
+      "kda_gate_norm_interleave_fp8 invalid input/output dtypes");
 
   const int64_t gathered_rows = out_q.size(0);
   if (gathered_rows <= 0) return;
@@ -565,40 +556,46 @@ void kda_gate_norm_interleave_fp8(
   const int64_t head_dim = x.size(2);
   RuntimeCheck(head_dim == kHeadDim, "kda_gate_norm_interleave_fp8 requires head_dim == 128");
   const int64_t expected_gate_rows = g_rank_major ? gathered_rows : num_tokens;
-  RuntimeCheck(gate.size(0) == expected_gate_rows && gate.size(1) == num_heads && gate.size(2) == kHeadDim,
-               "kda_gate_norm_interleave_fp8 gate shape mismatch");
-  RuntimeCheck(weight.size(0) == kHeadDim && weight.is_contiguous(),
-               "kda_gate_norm_interleave_fp8 requires contiguous weight [128]");
-  RuntimeCheck(out_q.size(1) == num_heads * kHeadDim && out_q.is_contiguous(),
-               "kda_gate_norm_interleave_fp8 out_q shape mismatch");
-  RuntimeCheck(out_s.size(0) == gathered_rows && out_s.size(1) == 1 && out_s.is_contiguous(),
-               "kda_gate_norm_interleave_fp8 out_s shape mismatch");
-  RuntimeCheck(cp_size > 0 && rank_rows > 0 && cp_size * rank_rows == gathered_rows && num_tokens <= gathered_rows,
-               "kda_gate_norm_interleave_fp8 invalid CP geometry");
+  RuntimeCheck(
+      gate.size(0) == expected_gate_rows && gate.size(1) == num_heads && gate.size(2) == kHeadDim,
+      "kda_gate_norm_interleave_fp8 gate shape mismatch");
+  RuntimeCheck(
+      weight.size(0) == kHeadDim && weight.is_contiguous(),
+      "kda_gate_norm_interleave_fp8 requires contiguous weight [128]");
+  RuntimeCheck(
+      out_q.size(1) == num_heads * kHeadDim && out_q.is_contiguous(),
+      "kda_gate_norm_interleave_fp8 out_q shape mismatch");
+  RuntimeCheck(
+      out_s.size(0) == gathered_rows && out_s.size(1) == 1 && out_s.is_contiguous(),
+      "kda_gate_norm_interleave_fp8 out_s shape mismatch");
+  RuntimeCheck(
+      cp_size > 0 && rank_rows > 0 && cp_size * rank_rows == gathered_rows && num_tokens <= gathered_rows,
+      "kda_gate_norm_interleave_fp8 invalid CP geometry");
   const bool use_hier = hier_chunk_rows > 0;
   if (use_hier) {
-    RuntimeCheck(intra_size > 0 && inter_size > 0 && intra_size * inter_size == cp_size &&
-                     (hier_chunk_rows % cp_size) == 0,
-                 "kda_gate_norm_interleave_fp8 invalid hierarchical CP layout");
+    RuntimeCheck(
+        intra_size > 0 && inter_size > 0 && intra_size * inter_size == cp_size && (hier_chunk_rows % cp_size) == 0,
+        "kda_gate_norm_interleave_fp8 invalid hierarchical CP layout");
   }
 
   const bool even_heads = (num_heads % 2) == 0;
   const int64_t req_stride_align = even_heads ? 8 : 4;
   const uintptr_t req_ptr_align = even_heads ? 16u : 8u;
   const uintptr_t req_out_align = even_heads ? 8u : 4u;
-  RuntimeCheck(x.stride(2) == 1 && gate.stride(2) == 1 &&
-                   (x.stride(0) % req_stride_align) == 0 && (x.stride(1) % req_stride_align) == 0 &&
-                   (gate.stride(0) % req_stride_align) == 0 && (gate.stride(1) % req_stride_align) == 0,
-               "kda_gate_norm_interleave_fp8 requires vector-aligned strides");
-  RuntimeCheck((reinterpret_cast<uintptr_t>(x.data_ptr()) % req_ptr_align) == 0 &&
-                   (reinterpret_cast<uintptr_t>(gate.data_ptr()) % req_ptr_align) == 0 &&
-                   (reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16u) == 0u &&
-                   (reinterpret_cast<uintptr_t>(out_q.data_ptr()) % req_out_align) == 0,
-               "kda_gate_norm_interleave_fp8 requires vector-aligned pointers");
+  RuntimeCheck(
+      x.stride(2) == 1 && gate.stride(2) == 1 && (x.stride(0) % req_stride_align) == 0 &&
+          (x.stride(1) % req_stride_align) == 0 && (gate.stride(0) % req_stride_align) == 0 &&
+          (gate.stride(1) % req_stride_align) == 0,
+      "kda_gate_norm_interleave_fp8 requires vector-aligned strides");
+  RuntimeCheck(
+      (reinterpret_cast<uintptr_t>(x.data_ptr()) % req_ptr_align) == 0 &&
+          (reinterpret_cast<uintptr_t>(gate.data_ptr()) % req_ptr_align) == 0 &&
+          (reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16u) == 0u &&
+          (reinterpret_cast<uintptr_t>(out_q.data_ptr()) % req_out_align) == 0,
+      "kda_gate_norm_interleave_fp8 requires vector-aligned pointers");
 
   const bool w_is_bf16 = is_type<bf16_t>(weight.dtype());
-  RuntimeCheck(w_is_bf16 || is_type<float>(weight.dtype()),
-               "kda_gate_norm_interleave_fp8 weight must be BF16 or FP32");
+  RuntimeCheck(w_is_bf16 || is_type<float>(weight.dtype()), "kda_gate_norm_interleave_fp8 weight must be BF16 or FP32");
 
   InterleaveLayout32 layout{};
   layout.num_tokens = static_cast<uint32_t>(num_tokens);
@@ -629,9 +626,8 @@ void kda_gate_norm_interleave_fp8(
     layout.fm_chunk_rank = FastDivMod32::make(chunk_rank_u32);
     layout.fm_inter = FastDivMod32::make(static_cast<uint32_t>(inter_size));
     layout.fm_rem_rank = FastDivMod32::make(rem_rank > 0u ? rem_rank : 1u);
-    if (rem_rank == 0u && is_pow2_u32(layout.cp_size) && is_pow2_u32(chunk_u32) &&
-        is_pow2_u32(chunk_rank_u32) && is_pow2_u32(static_cast<uint32_t>(intra_size)) &&
-        is_pow2_u32(static_cast<uint32_t>(inter_size))) {
+    if (rem_rank == 0u && is_pow2_u32(layout.cp_size) && is_pow2_u32(chunk_u32) && is_pow2_u32(chunk_rank_u32) &&
+        is_pow2_u32(static_cast<uint32_t>(intra_size)) && is_pow2_u32(static_cast<uint32_t>(inter_size))) {
       pow2_fast = true;
       layout.cp_shift = static_cast<uint32_t>(__builtin_ctz(layout.cp_size));
       layout.chunk_shift = static_cast<uint32_t>(__builtin_ctz(chunk_u32));
@@ -646,8 +642,8 @@ void kda_gate_norm_interleave_fp8(
 
   const int64_t needed_ctas = (gathered_rows + kWarpsPerCTA - 1) / kWarpsPerCTA;
   const int64_t max_ctas =
-      static_cast<int64_t>(host::runtime::get_sm_count(dev.device_id)) * 8;
-  const uint32_t grid = static_cast<uint32_t>(needed_ctas < max_ctas ? needed_ctas : max_ctas);
+      std::max<int64_t>(1, static_cast<int64_t>(host::runtime::get_sm_count(dev.device_id)) * 8);
+  const uint32_t grid = static_cast<uint32_t>(std::min(needed_ctas, max_ctas));
 
   auto launch_variant = [&](auto heads_tag, auto weight_tag, auto hier_tag, auto pow2_tag) {
     constexpr int kHeads = decltype(heads_tag)::value;

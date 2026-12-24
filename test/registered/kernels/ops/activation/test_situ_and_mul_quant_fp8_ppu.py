@@ -15,13 +15,20 @@ from sglang.kernels.ops.activation.situ_and_mul_quant_fp8_ppu import (
     situ_and_mul_quant_fp8_ppu_covered,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA/PPU device required"
+    not (torch.cuda.is_available() and get_device_sm() >= 89),
+    reason="SM89+ CUDA/PPU device with FP8 support required",
 )
+
+
+@pytest.fixture(autouse=True)
+def _enable_sail_per_token_quant_fp8_reg(monkeypatch):
+    monkeypatch.setenv("SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG", "1")
 
 
 @pytest.mark.parametrize(
@@ -41,8 +48,8 @@ pytestmark = pytest.mark.skipif(
         (64, 4096),
         (64, 5120),
         (80, 6144),
-        (440, 6144),   # 128t wave-aligned regime
-        (640, 6144),   # 256t regime
+        (440, 6144),  # 128t wave-aligned regime
+        (640, 6144),  # 256t regime
         (64, 7168),
         (64, 8192),
         # Tier 3: wide_kernel SMEM (I <= 24560) and 2-pass recompute (I > 24560)
@@ -128,12 +135,18 @@ def test_situ_and_mul_quant_fp8_adversarial_guards():
     assert not situ_and_mul_quant_fp8_ppu_covered(x_unaligned, 4.0, 25.0)
     with pytest.raises(RuntimeError):
         _situ_and_mul_quant_fp8_ppu_op(x_unaligned, oq[:1], os_[:1], 4.0, 25.0, True)
-    oq_4b = torch.empty(16 * I + 4, dtype=torch.uint8, device="cuda")[4:].view(16, I).view(torch.float8_e4m3fn)
+    oq_4b = (
+        torch.empty(16 * I + 4, dtype=torch.uint8, device="cuda")[4:]
+        .view(16, I)
+        .view(torch.float8_e4m3fn)
+    )
     with pytest.raises(RuntimeError):
         _situ_and_mul_quant_fp8_ppu_op(x, oq_4b, os_, 4.0, 25.0, True)
 
     # 5. Non-contiguous output rejected & M=0 validates metadata (rejects bad beta)
-    oq_noncontig = torch.empty(16, I + 16, dtype=torch.float8_e4m3fn, device="cuda")[:, :I]
+    oq_noncontig = torch.empty(16, I + 16, dtype=torch.float8_e4m3fn, device="cuda")[
+        :, :I
+    ]
     with pytest.raises(RuntimeError):
         _situ_and_mul_quant_fp8_ppu_op(x, oq_noncontig, os_, 4.0, 25.0, True)
     x0 = torch.empty(0, 2 * I, dtype=torch.bfloat16, device="cuda")
@@ -151,7 +164,9 @@ def test_situ_and_mul_quant_fp8_adversarial_guards():
     assert torch.isfinite(s_sp[1]).item() and torch.isfinite(s_sp[2]).item()
 
 
-@pytest.mark.parametrize("M,I", [(80, 768), (80, 4096), (440, 6144), (640, 6144), (32, 12288), (16, 28672)])
+@pytest.mark.parametrize(
+    "M,I", [(80, 768), (80, 4096), (440, 6144), (640, 6144), (32, 12288), (16, 28672)]
+)
 def test_situ_and_mul_quant_fp8_cuda_graph_nan_poisoned_replay(M, I):
     x = torch.randn(M, 2 * I, dtype=torch.bfloat16, device="cuda") * 2.0
     oq = torch.empty(M, I, dtype=torch.float8_e4m3fn, device="cuda")

@@ -9,19 +9,20 @@
 
 #pragma once
 
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <type_traits>
 
 namespace sglang::situ_and_mul_quant_fp8_ppu {
@@ -59,10 +60,7 @@ __device__ __forceinline__ uint4 ld_u4_cs(const void* ptr) {
 
 __device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
-               :
-               : "l"(ptr), "r"(v.x), "r"(v.y)
-               : "memory");
+  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" : : "l"(ptr), "r"(v.x), "r"(v.y) : "memory");
 #else
   *reinterpret_cast<uint2*>(ptr) = v;
 #endif
@@ -103,13 +101,8 @@ __device__ __forceinline__ float situ_sigmoidf(float x) {
 }
 
 template <bool kHasLinearBeta>
-__device__ __forceinline__ float situ_activate(
-    float g,
-    float u,
-    float beta,
-    float inv_beta,
-    float linear_beta,
-    float inv_linear_beta) {
+__device__ __forceinline__ float
+situ_activate(float g, float u, float beta, float inv_beta, float linear_beta, float inv_linear_beta) {
   const float gate_out = beta * situ_tanhf(g * inv_beta) * situ_sigmoidf(g);
   float up_out;
   if constexpr (kHasLinearBeta) {
@@ -152,8 +145,7 @@ __device__ __forceinline__ uint32_t bf16x2_max(uint32_t a, uint32_t b) {
   __nv_bfloat162 ca = *reinterpret_cast<const __nv_bfloat162*>(&a);
   __nv_bfloat162 cb = *reinterpret_cast<const __nv_bfloat162*>(&b);
   __nv_bfloat162 res = __floats2bfloat162_rn(
-      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)),
-      fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
+      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)), fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
   return *reinterpret_cast<const uint32_t*>(&res);
 #endif
 }
@@ -260,8 +252,7 @@ struct Params {
 // 4 warps/CTA = 4 tokens/CTA, zero __syncthreads(), zero SMEM.
 // ---------------------------------------------------------------------------
 template <bool kHasLinearBeta, int kMaxIters>
-__global__ __launch_bounds__(128) void situ_and_mul_quant_fp8_warp_reg_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(128) void situ_and_mul_quant_fp8_warp_reg_kernel(const __grid_constant__ Params p) {
   constexpr int kWarpsPerCTA = 4;
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -282,8 +273,8 @@ __global__ __launch_bounds__(128) void situ_and_mul_quant_fp8_warp_reg_kernel(
     if (idx < num_u4) {
       const uint4 g_raw = ld_u4_cs(gate_ptr + idx * 8);
       const uint4 u_raw = ld_u4_cs(up_ptr + idx * 8);
-      y_bf[it] = compute_situ_u4<kHasLinearBeta>(
-          g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
+      y_bf[it] =
+          compute_situ_u4<kHasLinearBeta>(g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
     }
   }
 
@@ -294,7 +285,7 @@ __global__ __launch_bounds__(128) void situ_and_mul_quant_fp8_warp_reg_kernel(
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&max_bits);
   const float token_amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = exact_div_e4m3_max_f32(token_amax);
-  const float inv_scale = (scale == 0.0f) ? 0.0f : exact_rcp_f32(scale);
+  const float inv_scale = (scale >= 1.17549435e-38f) ? exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int it = 0; it < kMaxIters; ++it) {
@@ -314,8 +305,7 @@ __global__ __launch_bounds__(128) void situ_and_mul_quant_fp8_warp_reg_kernel(
 // 12 uint32 registers/thread, zero SMEM spill, single __syncthreads()).
 // ---------------------------------------------------------------------------
 template <bool kHasLinearBeta, int kThreads, int kMaxIters, bool kExactFull>
-__global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_reg_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_reg_kernel(const __grid_constant__ Params p) {
   constexpr int kWarps = kThreads / 32;
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= p.num_tokens) return;
@@ -338,8 +328,8 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_reg_kerne
     if (kExactFull || idx < num_u4) {
       const uint4 g_raw = ld_u4_cs(gate_ptr + idx * 8);
       const uint4 u_raw = ld_u4_cs(up_ptr + idx * 8);
-      y_bf[it] = compute_situ_u4<kHasLinearBeta>(
-          g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
+      y_bf[it] =
+          compute_situ_u4<kHasLinearBeta>(g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
     }
   }
 
@@ -363,7 +353,7 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_reg_kerne
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&block_max);
   const float token_amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = exact_div_e4m3_max_f32(token_amax);
-  const float inv_scale = (scale == 0.0f) ? 0.0f : exact_rcp_f32(scale);
+  const float inv_scale = (scale >= 1.17549435e-38f) ? exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int it = 0; it < kMaxIters; ++it) {
@@ -383,8 +373,7 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_reg_kerne
 // 128 threads x 2 x 16 = 4096 -> 16 uint32 regs/thread, 128 threads/CTA).
 // ---------------------------------------------------------------------------
 template <bool kHasLinearBeta, int kThreads, int kVec16Iters>
-__global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_vec16_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_vec16_kernel(const __grid_constant__ Params p) {
   constexpr int kWarps = kThreads / 32;
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= p.num_tokens) return;
@@ -408,10 +397,8 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_vec16_ker
     const uint4 g1 = ld_u4_cs(gate_ptr + base16 + 8);
     const uint4 u0 = ld_u4_cs(up_ptr + base16);
     const uint4 u1 = ld_u4_cs(up_ptr + base16 + 8);
-    y_lo[it] = compute_situ_u4<kHasLinearBeta>(
-        g0, u0, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
-    y_hi[it] = compute_situ_u4<kHasLinearBeta>(
-        g1, u1, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
+    y_lo[it] = compute_situ_u4<kHasLinearBeta>(g0, u0, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
+    y_hi[it] = compute_situ_u4<kHasLinearBeta>(g1, u1, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
   }
 
 #pragma unroll
@@ -434,7 +421,7 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_vec16_ker
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&block_max);
   const float token_amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = exact_div_e4m3_max_f32(token_amax);
-  const float inv_scale = (scale == 0.0f) ? 0.0f : exact_rcp_f32(scale);
+  const float inv_scale = (scale >= 1.17549435e-38f) ? exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int it = 0; it < kVec16Iters; ++it) {
@@ -454,8 +441,7 @@ __global__ __launch_bounds__(kThreads) void situ_and_mul_quant_fp8_cta_vec16_ker
 // or recomputes in 2 passes for arbitrarily large I.
 // ---------------------------------------------------------------------------
 template <bool kHasLinearBeta, bool kUseSmem>
-__global__ __launch_bounds__(256) void situ_and_mul_quant_fp8_wide_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(256) void situ_and_mul_quant_fp8_wide_kernel(const __grid_constant__ Params p) {
   constexpr int kThreads = 256;
   constexpr int kWarps = kThreads / 32;
   const int64_t row = static_cast<int64_t>(blockIdx.x);
@@ -477,8 +463,8 @@ __global__ __launch_bounds__(256) void situ_and_mul_quant_fp8_wide_kernel(
   for (int64_t idx = tid; idx < num_u4; idx += kThreads) {
     const uint4 g_raw = kUseSmem ? ld_u4_cs(gate_ptr + idx * 8) : *reinterpret_cast<const uint4*>(gate_ptr + idx * 8);
     const uint4 u_raw = kUseSmem ? ld_u4_cs(up_ptr + idx * 8) : *reinterpret_cast<const uint4*>(up_ptr + idx * 8);
-    const uint4 yb = compute_situ_u4<kHasLinearBeta>(
-        g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
+    const uint4 yb =
+        compute_situ_u4<kHasLinearBeta>(g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, max_bits);
     if constexpr (kUseSmem) {
       smem_y[idx] = yb;
     }
@@ -504,7 +490,7 @@ __global__ __launch_bounds__(256) void situ_and_mul_quant_fp8_wide_kernel(
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&block_max);
   const float token_amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = exact_div_e4m3_max_f32(token_amax);
-  const float inv_scale = (scale == 0.0f) ? 0.0f : exact_rcp_f32(scale);
+  const float inv_scale = (scale >= 1.17549435e-38f) ? exact_rcp_f32(scale) : 0.0f;
 
   for (int64_t idx = tid; idx < num_u4; idx += kThreads) {
     uint4 yb;
@@ -514,8 +500,7 @@ __global__ __launch_bounds__(256) void situ_and_mul_quant_fp8_wide_kernel(
       const uint4 g_raw = *reinterpret_cast<const uint4*>(gate_ptr + idx * 8);
       const uint4 u_raw = *reinterpret_cast<const uint4*>(up_ptr + idx * 8);
       uint32_t dummy = 0u;
-      yb = compute_situ_u4<kHasLinearBeta>(
-          g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, dummy);
+      yb = compute_situ_u4<kHasLinearBeta>(g_raw, u_raw, p.beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, dummy);
     }
     st_u2_cs(dst_ptr + idx * 8, quant_u4_bf16_to_u2_fp8(yb, inv_scale));
   }
@@ -533,46 +518,52 @@ void run(
     bool has_linear_beta) {
   using namespace host;
 
-  RuntimeCheck(input.ndim() == 2 && out_q.ndim() == 2 && out_s.ndim() == 2,
-               "situ_and_mul_quant_fp8_ppu requires 2D tensors");
+  RuntimeCheck(
+      input.ndim() == 2 && out_q.ndim() == 2 && out_s.ndim() == 2, "situ_and_mul_quant_fp8_ppu requires 2D tensors");
   const auto dev = input.device();
-  RuntimeCheck(dev.device_type == kDLCUDA &&
-                   out_q.device().device_type == kDLCUDA && out_q.device().device_id == dev.device_id &&
-                   out_s.device().device_type == kDLCUDA && out_s.device().device_id == dev.device_id,
-               "situ_and_mul_quant_fp8_ppu requires all tensors on the same CUDA device");
-  RuntimeCheck(is_type<bf16_t>(input.dtype()) && out_q.dtype().bits == 8 && out_q.dtype().lanes == 1 &&
-                   is_type<float>(out_s.dtype()),
-               "situ_and_mul_quant_fp8_ppu requires BF16 input, scalar 8-bit out_q, and FP32 out_s");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && out_q.device().device_type == kDLCUDA &&
+          out_q.device().device_id == dev.device_id && out_s.device().device_type == kDLCUDA &&
+          out_s.device().device_id == dev.device_id,
+      "situ_and_mul_quant_fp8_ppu requires all tensors on the same CUDA device");
+  RuntimeCheck(
+      is_type<bf16_t>(input.dtype()) && out_q.dtype().bits == 8 && out_q.dtype().lanes == 1 &&
+          is_type<float>(out_s.dtype()),
+      "situ_and_mul_quant_fp8_ppu requires BF16 input, scalar 8-bit out_q, and FP32 out_s");
   const int64_t num_tokens = input.size(0);
-  RuntimeCheck(num_tokens >= 0 && num_tokens <= INT32_MAX,
-               "situ_and_mul_quant_fp8_ppu: num_tokens must be in [0, INT32_MAX]");
+  RuntimeCheck(
+      num_tokens >= 0 && num_tokens <= INT32_MAX, "situ_and_mul_quant_fp8_ppu: num_tokens must be in [0, INT32_MAX]");
   const int64_t hidden_dim = out_q.size(1);
-  RuntimeCheck(hidden_dim > 0 && hidden_dim <= (INT32_MAX / 2) && (hidden_dim % 8) == 0,
-               "situ_and_mul_quant_fp8_ppu requires hidden_dim > 0, <= INT32_MAX/2, and hidden_dim % 8 == 0");
-  RuntimeCheck(input.size(1) == hidden_dim * 2,
-               "situ_and_mul_quant_fp8_ppu requires input.size(1) == 2 * hidden_dim");
-  RuntimeCheck(out_q.size(0) == num_tokens && out_s.size(0) == num_tokens && out_s.size(1) == 1,
-               "situ_and_mul_quant_fp8_ppu output shape mismatch");
+  RuntimeCheck(
+      hidden_dim > 0 && hidden_dim <= (INT32_MAX / 2) && (hidden_dim % 8) == 0,
+      "situ_and_mul_quant_fp8_ppu requires hidden_dim > 0, <= INT32_MAX/2, and hidden_dim % 8 == 0");
+  RuntimeCheck(input.size(1) == hidden_dim * 2, "situ_and_mul_quant_fp8_ppu requires input.size(1) == 2 * hidden_dim");
+  RuntimeCheck(
+      out_q.size(0) == num_tokens && out_s.size(0) == num_tokens && out_s.size(1) == 1,
+      "situ_and_mul_quant_fp8_ppu output shape mismatch");
   const int64_t in_row_stride = input.stride(0);
-  RuntimeCheck(input.stride(1) == 1 && in_row_stride >= 0 && (in_row_stride % 8) == 0 &&
-                   out_q.is_contiguous() && out_s.is_contiguous(),
-               "situ_and_mul_quant_fp8_ppu requires non-negative vector-aligned input stride and contiguous outputs");
+  RuntimeCheck(
+      input.stride(1) == 1 && in_row_stride >= 0 && (in_row_stride % 8) == 0 && out_q.is_contiguous() &&
+          out_s.is_contiguous(),
+      "situ_and_mul_quant_fp8_ppu requires non-negative vector-aligned input stride and contiguous outputs");
 
-  RuntimeCheck(std::isfinite(beta) && beta != 0.0,
-               "situ_and_mul_quant_fp8_ppu requires finite non-zero beta");
+  RuntimeCheck(std::isfinite(beta) && beta != 0.0, "situ_and_mul_quant_fp8_ppu requires finite non-zero beta");
   const float beta_f = static_cast<float>(beta);
   const float inv_beta_f = 1.0f / beta_f;
-  RuntimeCheck(std::isfinite(beta_f) && beta_f != 0.0f && std::isfinite(inv_beta_f),
-               "situ_and_mul_quant_fp8_ppu requires float32-representable beta with finite reciprocal");
+  RuntimeCheck(
+      std::isfinite(beta_f) && beta_f != 0.0f && std::isfinite(inv_beta_f),
+      "situ_and_mul_quant_fp8_ppu requires float32-representable beta with finite reciprocal");
   float linear_beta_f = 0.0f;
   float inv_linear_beta_f = 0.0f;
   if (has_linear_beta) {
-    RuntimeCheck(std::isfinite(linear_beta) && linear_beta != 0.0,
-                 "situ_and_mul_quant_fp8_ppu requires finite non-zero linear_beta");
+    RuntimeCheck(
+        std::isfinite(linear_beta) && linear_beta != 0.0,
+        "situ_and_mul_quant_fp8_ppu requires finite non-zero linear_beta");
     linear_beta_f = static_cast<float>(linear_beta);
     inv_linear_beta_f = 1.0f / linear_beta_f;
-    RuntimeCheck(std::isfinite(linear_beta_f) && linear_beta_f != 0.0f && std::isfinite(inv_linear_beta_f),
-                 "situ_and_mul_quant_fp8_ppu requires float32-representable linear_beta with finite reciprocal");
+    RuntimeCheck(
+        std::isfinite(linear_beta_f) && linear_beta_f != 0.0f && std::isfinite(inv_linear_beta_f),
+        "situ_and_mul_quant_fp8_ppu requires float32-representable linear_beta with finite reciprocal");
   }
 
   if (num_tokens == 0) return;
@@ -580,27 +571,29 @@ void run(
   const void* in_ptr = input.data_ptr();
   void* oq_ptr = out_q.data_ptr();
   void* os_ptr = out_s.data_ptr();
-  RuntimeCheck(in_ptr != nullptr && oq_ptr != nullptr && os_ptr != nullptr &&
-                   (reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u &&
-                   (reinterpret_cast<uintptr_t>(oq_ptr) % 8u) == 0u &&
-                   (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u,
-               "situ_and_mul_quant_fp8_ppu requires non-null 16B-aligned input, 8B-aligned out_q, and 4B-aligned out_s");
+  RuntimeCheck(
+      in_ptr != nullptr && oq_ptr != nullptr && os_ptr != nullptr &&
+          (reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u && (reinterpret_cast<uintptr_t>(oq_ptr) % 8u) == 0u &&
+          (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u,
+      "situ_and_mul_quant_fp8_ppu requires non-null 16B-aligned input, 8B-aligned out_q, and 4B-aligned out_s");
 
   const int64_t in_cols = hidden_dim * 2;
-  RuntimeCheck(num_tokens <= 1 || in_row_stride <= (INT64_MAX - in_cols) / (num_tokens - 1),
-               "situ_and_mul_quant_fp8_ppu: input stride overflow");
+  RuntimeCheck(
+      num_tokens <= 1 || in_row_stride <= (INT64_MAX - in_cols) / (num_tokens - 1),
+      "situ_and_mul_quant_fp8_ppu: input stride overflow");
   const int64_t in_elem_span = (num_tokens > 1 ? (num_tokens - 1) * in_row_stride : 0) + in_cols;
   const uint64_t out_elems = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(hidden_dim);
-  RuntimeCheck(static_cast<uint64_t>(in_elem_span) <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(__nv_bfloat16)) &&
-                   out_elems <= static_cast<uint64_t>(UINTPTR_MAX),
-               "situ_and_mul_quant_fp8_ppu: tensor byte span overflow");
+  RuntimeCheck(
+      static_cast<uint64_t>(in_elem_span) <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(__nv_bfloat16)) &&
+          out_elems <= static_cast<uint64_t>(UINTPTR_MAX),
+      "situ_and_mul_quant_fp8_ppu: tensor byte span overflow");
   const size_t in_bytes = static_cast<size_t>(in_elem_span) * sizeof(__nv_bfloat16);
   const size_t oq_bytes = static_cast<size_t>(out_elems);
   const size_t os_bytes = static_cast<size_t>(num_tokens) * sizeof(float);
-  RuntimeCheck(!ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) &&
-                   !ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
-                   !ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes),
-               "situ_and_mul_quant_fp8_ppu: input/out_q/out_s must not alias");
+  RuntimeCheck(
+      !ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) && !ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
+          !ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes),
+      "situ_and_mul_quant_fp8_ppu: input/out_q/out_s must not alias");
 
   Params p{};
   p.input = static_cast<const __nv_bfloat16*>(in_ptr);
@@ -677,8 +670,10 @@ void run(
     }
   };
 
-  if (has_linear_beta) dispatch(std::true_type{});
-  else dispatch(std::false_type{});
+  if (has_linear_beta)
+    dispatch(std::true_type{});
+  else
+    dispatch(std::false_type{});
 }
 
 }  // namespace sglang::situ_and_mul_quant_fp8_ppu

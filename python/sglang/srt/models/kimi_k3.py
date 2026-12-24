@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -176,6 +176,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
+    get_lora,
     get_model,
     get_parallel,
     get_platform,
@@ -188,7 +189,11 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.common import BumpAllocator, get_bool_env_var
 from sglang.srt.utils.device import is_sail
-from sglang.srt.utils.log_utils import print_warning_once, rank0_log
+from sglang.srt.utils.log_utils import (
+    print_info_once,
+    print_warning_once,
+    rank0_log,
+)
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import TGVMRanges
@@ -547,9 +552,7 @@ class KimiK3MLP(nn.Module):
                     else hidden_states.device
                 )
                 dev_idx = (
-                    dev.index
-                    if dev.index is not None
-                    else torch.cuda.current_device()
+                    dev.index if dev.index is not None else torch.cuda.current_device()
                 )
                 phys_sms = int(
                     torch.cuda.get_device_properties(dev_idx).multi_processor_count
@@ -573,6 +576,7 @@ class KimiK3MLP(nn.Module):
         if (
             is_sail()
             and envs.SGLANG_SAIL_FUSED_SITU_QUANT_FP8.get()
+            and not get_forward().sp_active
             and isinstance(self.act_fn, SituAndMul)
             and _is_sail_online_fp8_linear(self.down_proj)
         ):
@@ -582,8 +586,11 @@ class KimiK3MLP(nn.Module):
                 situ_and_mul_quant_fp8_ppu_enabled,
             )
 
-            if situ_and_mul_quant_fp8_ppu_enabled() and situ_and_mul_quant_fp8_ppu_covered(
-                gate_up, self.act_fn.beta, self.act_fn.linear_beta
+            if (
+                situ_and_mul_quant_fp8_ppu_enabled()
+                and situ_and_mul_quant_fp8_ppu_covered(
+                    gate_up, self.act_fn.beta, self.act_fn.linear_beta
+                )
             ):
                 act_out = situ_and_mul_quant_fp8_ppu(
                     gate_up,
@@ -1160,7 +1167,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             and k3_ar_fusion.moe_front_all_gather_fits(num_tokens, shard[1])
         )
 
-    def _mega_moe_buffer(self):
+    def _mega_moe_buffer(self, num_experts: Optional[int] = None):
         from sglang.srt.layers.moe.mega_moe import (
             _get_mega_moe_symm_buffer,
             _mega_moe_mma_type,
@@ -1168,7 +1175,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
 
         return _get_mega_moe_symm_buffer(
             get_parallel().moe_ep_group.device_group,
-            num_experts=self.experts.num_experts,
+            num_experts=(
+                self.experts.num_experts if num_experts is None else num_experts
+            ),
             num_max_tokens_per_rank=(
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
             ),
@@ -1223,127 +1232,202 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         use_sail_int32_probe = (
             is_sail() and envs.SGLANG_SAIL_MEGA_MOE_ALLOW_INT32_IDS.get()
         )
-        buf = self._mega_moe_buffer()
-
-        topk_ids_dtype = torch.int32
-        if num_tokens > 0:
-            if use_sail_int32_probe and (
-                topk_output.topk_ids.dtype == torch.int64
-                or _can_use_int32_pre_dispatch(
-                    topk_output.topk_ids, mma_type=ppu_mma_type, group_size=32
-                )
-            ):
-                topk_ids_in = topk_output.topk_ids
-            elif use_sail_int32_probe:
-                topk_ids_in = topk_output.topk_ids.to(torch.int64)
-            else:
-                topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
-            topk_weights_in = topk_output.topk_weights.to(torch.float32)
-        else:
-            topk_ids_in = routed_input.new_empty(
-                (0, self._mega_top_k), dtype=topk_ids_dtype
-            )
-            topk_weights_in = routed_input.new_empty(
-                (0, self._mega_top_k), dtype=torch.float32
-            )
-
-        valid_rows = None
-        if not is_sail() and valid_token_count is not None and mma_type == "mxf4xmxf4":
-            # The graph bucket is static; its live CP prefix changes on replay.
-            # Mask NaNs as well as routes before quantization/dispatch.
-            valid_rows = (
-                torch.arange(num_tokens, device=routed_input.device) < valid_token_count
-            )
-            routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
-            topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
-            topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
-
-        if is_sail():
-            routed_input = routed_input.contiguous()
-            topk_ids_in = topk_ids_in.contiguous()
-            topk_weights_in = topk_weights_in.contiguous()
-
-        dispatch_args = (
-            routed_input,
-            topk_ids_in,
-            topk_weights_in,
-            buf.x,
-            buf.x_sf,
-            buf.topk_idx,
-            buf.topk_weights,
+        ultra_ep = (
+            getattr(self.experts, "_ppu_mega_ultra_ep", None) if is_sail() else None
         )
-        if is_sail():
-            if use_sail_int32_probe:
-                _sail_mega_moe_pre_dispatch(
-                    deep_gemm,
-                    routed_input,
-                    topk_ids_in,
-                    topk_weights_in,
-                    buf,
-                    num_tokens,
-                    group_size=32,
-                    mma_type=ppu_mma_type,
-                )
+        use_ultra_ep = False
+        if (
+            ultra_ep is not None
+            and mma_type == "mxf4xmxf4"
+            and bool(get_forward().is_extend_in_batch)
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+        ):
+            from sglang.srt.layers.moe.ppu_mega_moe_ultra_ep import (
+                prepare_prefill,
+                should_use_ultra_ep_for_prefill,
+            )
+
+            use_ultra_ep = should_use_ultra_ep_for_prefill(ultra_ep, num_tokens)
+
+        weight_event = None
+        ultra_ep_replica_kwargs = {}
+        topk_ids_dtype = torch.int32
+        if use_ultra_ep:
+            # UltraEP expects int64 logical IDs and may reroute in place; preserve
+            # the caller's logical IDs and participate in lockstep even on empty
+            # DP/CP shards so collective placement barriers never diverge.
+            if num_tokens > 0:
+                routed_ids = topk_output.topk_ids.to(torch.int64).contiguous()
+                if routed_ids is topk_output.topk_ids:
+                    routed_ids = routed_ids.clone()
+                topk_weights_in = topk_output.topk_weights.to(torch.float32)
             else:
+                routed_ids = routed_input.new_empty(
+                    (0, self._mega_top_k), dtype=torch.int64
+                )
+                topk_weights_in = routed_input.new_empty(
+                    (0, self._mega_top_k), dtype=torch.float32
+                )
+            topk_ids_in, weight_event = prepare_prefill(self.experts, routed_ids)
+        try:
+            if use_ultra_ep:
+                buf = self._mega_moe_buffer(
+                    num_experts=ultra_ep.num_global_physical_experts
+                )
+                replica = ultra_ep.replica_weight_pool()
+                ultra_ep_replica_kwargs = {
+                    "l1_weights_replicas": (replica.w1, replica.w1_scale),
+                    "l2_weights_replicas": (replica.w2, replica.w2_scale),
+                }
+            else:
+                buf = self._mega_moe_buffer()
+                if num_tokens > 0:
+                    if use_sail_int32_probe and (
+                        topk_output.topk_ids.dtype == torch.int64
+                        or _can_use_int32_pre_dispatch(
+                            topk_output.topk_ids, mma_type=ppu_mma_type, group_size=32
+                        )
+                    ):
+                        topk_ids_in = topk_output.topk_ids
+                    elif use_sail_int32_probe:
+                        topk_ids_in = topk_output.topk_ids.to(torch.int64)
+                    else:
+                        topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
+                    topk_weights_in = topk_output.topk_weights.to(torch.float32)
+                else:
+                    if use_sail_int32_probe:
+                        probe_empty = routed_input.new_empty(
+                            (0, self._mega_top_k), dtype=torch.int32
+                        )
+                        empty_ids_dtype = (
+                            torch.int32
+                            if _can_use_int32_pre_dispatch(
+                                probe_empty,
+                                mma_type=ppu_mma_type,
+                                group_size=32,
+                            )
+                            else torch.int64
+                        )
+                    else:
+                        empty_ids_dtype = topk_ids_dtype
+                    topk_ids_in = routed_input.new_empty(
+                        (0, self._mega_top_k), dtype=empty_ids_dtype
+                    )
+                    topk_weights_in = routed_input.new_empty(
+                        (0, self._mega_top_k), dtype=torch.float32
+                    )
+
+            valid_rows = None
+            if (
+                not is_sail()
+                and valid_token_count is not None
+                and mma_type == "mxf4xmxf4"
+            ):
+                # The graph bucket is static; its live CP prefix changes on replay.
+                # Mask NaNs as well as routes before quantization/dispatch.
+                valid_rows = (
+                    torch.arange(num_tokens, device=routed_input.device)
+                    < valid_token_count
+                )
+                routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
+                topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
+                topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
+
+            if is_sail():
+                routed_input = routed_input.contiguous()
+                topk_ids_in = topk_ids_in.contiguous()
+                topk_weights_in = topk_weights_in.contiguous()
+
+            dispatch_args = (
+                routed_input,
+                topk_ids_in,
+                topk_weights_in,
+                buf.x,
+                buf.x_sf,
+                buf.topk_idx,
+                buf.topk_weights,
+            )
+            if is_sail():
+                if use_sail_int32_probe:
+                    _sail_mega_moe_pre_dispatch(
+                        deep_gemm,
+                        routed_input,
+                        topk_ids_in,
+                        topk_weights_in,
+                        buf,
+                        num_tokens,
+                        group_size=32,
+                        mma_type=ppu_mma_type,
+                    )
+                else:
+                    deep_gemm.mega_moe_pre_dispatch(
+                        *dispatch_args,
+                        num_tokens=num_tokens,
+                        group_size=32,
+                        mma_type=ppu_mma_type,
+                    )
+            elif mma_type == "mxf4xmxf4":
+                # The SGLang dispatcher writes FP8; packed E2M1 uses DeepGEMM.
                 deep_gemm.mega_moe_pre_dispatch(
                     *dispatch_args,
                     num_tokens=num_tokens,
                     group_size=32,
-                    mma_type=ppu_mma_type,
+                    mma_type=mma_type,
                 )
-        elif mma_type == "mxf4xmxf4":
-            # The SGLang dispatcher writes FP8; packed E2M1 uses DeepGEMM.
-            deep_gemm.mega_moe_pre_dispatch(
-                *dispatch_args,
-                num_tokens=num_tokens,
-                group_size=32,
-                mma_type=mma_type,
-            )
-        else:
-            mega_moe_pre_dispatch(
-                *dispatch_args,
-                quant_group_size=32,
-                num_token_non_padded=valid_token_count,
-            )
-        # CUDA's tvm-ffi binding needs a non-null data_ptr; PPU accepts empty ranks.
-        y = torch.empty(
-            (num_tokens if is_sail() else max(num_tokens, 1), self.moe_hidden_size),
-            dtype=torch.bfloat16,
-            device=routed_input.device,
-        )
-        with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-            if is_sail():
-                mega_moe_kernel = {
-                    "mxf4xmxf4": deep_gemm.fp4_fp4_mega_moe,
-                    "fp8xmxfp4": deep_gemm.fp8_fp4_mega_moe,
-                    "bf16xmxfp4": deep_gemm.bf16_fp4_mega_moe,
-                }[mma_type]
             else:
-                mega_moe_kernel = deep_gemm.fp8_fp4_mega_moe
-            situ_kwargs = (
-                {
-                    "situ_beta": self.experts.moe_runner_config.gemm1_alpha,
-                    "situ_linear_beta": (
-                        self.experts.moe_runner_config.gemm1_clamp_limit
-                    ),
-                }
-                if is_sail()
-                else {}
+                mega_moe_pre_dispatch(
+                    *dispatch_args,
+                    quant_group_size=32,
+                    num_token_non_padded=valid_token_count,
+                )
+            # CUDA's tvm-ffi binding needs a non-null data_ptr; PPU accepts empty ranks.
+            y = torch.empty(
+                (num_tokens if is_sail() else max(num_tokens, 1), self.moe_hidden_size),
+                dtype=torch.bfloat16,
+                device=routed_input.device,
             )
-            if not is_sail() or mma_type == "mxf4xmxf4":
-                situ_kwargs["recipe"] = (1, 1, 32)
-            if not is_sail():
-                # PPU MegaMoE entries do not accept the community token hint.
-                situ_kwargs["global_num_tokens"] = _mega_moe_global_tokens_hint(buf)
-            mega_moe_kernel(
-                y,
-                self.experts.mega_l1_weights,
-                self.experts.mega_l2_weights,
-                buf,
-                activation="situ",
-                fast_math=True,
-                **situ_kwargs,
-            )
+            with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                if is_sail():
+                    mega_moe_kernel = {
+                        "mxf4xmxf4": deep_gemm.fp4_fp4_mega_moe,
+                        "fp8xmxfp4": deep_gemm.fp8_fp4_mega_moe,
+                        "bf16xmxfp4": deep_gemm.bf16_fp4_mega_moe,
+                    }[mma_type]
+                else:
+                    mega_moe_kernel = deep_gemm.fp8_fp4_mega_moe
+                situ_kwargs = (
+                    {
+                        "situ_beta": self.experts.moe_runner_config.gemm1_alpha,
+                        "situ_linear_beta": (
+                            self.experts.moe_runner_config.gemm1_clamp_limit
+                        ),
+                    }
+                    if is_sail()
+                    else {}
+                )
+                if not is_sail() or mma_type == "mxf4xmxf4":
+                    situ_kwargs["recipe"] = (1, 1, 32)
+                if not is_sail():
+                    # PPU MegaMoE entries do not accept the community token hint.
+                    situ_kwargs["global_num_tokens"] = _mega_moe_global_tokens_hint(buf)
+                if ultra_ep_replica_kwargs:
+                    situ_kwargs.update(ultra_ep_replica_kwargs)
+                if weight_event is not None:
+                    weight_event.current_stream_wait()
+                    weight_event = None
+                mega_moe_kernel(
+                    y,
+                    self.experts.mega_l1_weights,
+                    self.experts.mega_l2_weights,
+                    buf,
+                    activation="situ",
+                    fast_math=True,
+                    **situ_kwargs,
+                )
+        finally:
+            if weight_event is not None:
+                weight_event.current_stream_wait()
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
         # the combine writes zeros for a row with no route, so only mxf4 masks.
@@ -1479,6 +1563,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             and self.shared_experts is not None
             and not self._shared_experts_tp_comm
             and not fine_grained_overlap
+            and not get_forward().sp_active
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
             and hidden_states.shape[0] > 0
@@ -2833,6 +2918,31 @@ class KimiK3DeltaAttention(nn.Module):
             offset += size
         return True
 
+    def _register_ppu_w8a8_qkvgbfa_hook(self) -> None:
+        """Ensure _try_build_ppu_w8a8_qkvgbfa runs after online FP8 weight postprocess/reload."""
+        if not (is_sail() and envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()):
+            return
+        # Check quant_method (not weight.dtype): registration runs at __init__
+        # and post_load_weights() while weights are still BF16 before
+        # process_weights_after_loading() quantizes them to FP8.
+        if not getattr(
+            getattr(self.fused_qkvg_proj, "quant_method", None),
+            "is_online_channelwise_fp8",
+            False,
+        ):
+            return
+        hooks = getattr(self.fused_qkvg_proj, "_sail_post_fp8_weight_hooks", None)
+        if hooks is None:
+            hooks = []
+            self.fused_qkvg_proj._sail_post_fp8_weight_hooks = hooks
+        if self._try_build_ppu_w8a8_qkvgbfa not in hooks:
+            hooks.append(self._try_build_ppu_w8a8_qkvgbfa)
+
+    def _clear_ppu_w8a8_qkvgbfa(self) -> None:
+        self._ppu_qkvgbfa_w = None
+        self._ppu_qkvgbfa_scale = None
+        self._ppu_qkvgbfa_sizes = None
+
     def _try_build_ppu_w8a8_qkvgbfa(self) -> None:
         """Fuse SAIL online W8A8 fused_qkvg_proj with per-channel FP8 [f_a | b].
 
@@ -2840,18 +2950,39 @@ class KimiK3DeltaAttention(nn.Module):
         each head's own E4M3 scale and avoiding standalone N<64 fallback), then
         concatenates them onto fused_qkvg_proj so one FP8 GEMM produces
         [q, k, v, g, f_a, b] from a single per-token quantization of hidden_states.
-        Gated on ``SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8=1``.
+        Gated on ``SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8=1``. Built deterministically
+        after online FP8 post-processing and refreshed in place across disk reloads so
+        CUDA-graph weight pointers stay valid and LoRA is never bypassed.
         """
         if not (is_sail() and envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()):
+            self._clear_ppu_w8a8_qkvgbfa()
+            return
+        if get_lora().enable_lora or get_lora().lora_paths:
+            self._clear_ppu_w8a8_qkvgbfa()
+            return
+        exec_cfg = get_exec()
+        offload_cfg = getattr(exec_cfg, "offload", None)
+        if (
+            (getattr(offload_cfg, "cpu_offload_gb", 0) or 0) > 0
+            or (getattr(offload_cfg, "offload_group_size", 0) or 0) > 0
+            or (getattr(exec_cfg, "cpu_offload_gb", 0) or 0) > 0
+            or (getattr(getattr(exec_cfg, "memory", None), "cpu_offload_gb", 0) or 0)
+            > 0
+        ):
+            self._clear_ppu_w8a8_qkvgbfa()
             return
         if torch.cuda.is_current_stream_capturing():
             return
+        if self._bfa_f_b_w is None and self.use_full_rank_gate:
+            # Presharded loading runs postprocess_weights without post_load_weights.
+            self._merge_bfa_weights()
         if not (
             self.use_full_rank_gate
             and _is_sail_online_fp8_linear(self.fused_qkvg_proj)
             and self._bfa_scale is None
             and self._bfa_f_b_w is not None
         ):
+            self._clear_ppu_w8a8_qkvgbfa()
             return
         qkvg_w = getattr(self.fused_qkvg_proj, "weight", None)
         qkvg_s = getattr(self.fused_qkvg_proj, "channel_scale", None)
@@ -2863,12 +2994,16 @@ class KimiK3DeltaAttention(nn.Module):
             or fa_w is None
             or b_w is None
             or qkvg_w.dtype != torch.float8_e4m3fn
+            or not qkvg_w.is_cuda
+            or not fa_w.is_cuda
+            or not b_w.is_cuda
             or fa_w.dtype != torch.bfloat16
             or b_w.dtype != torch.bfloat16
             or qkvg_w.shape[1] != fa_w.shape[1]
             or qkvg_w.shape[1] != b_w.shape[1]
             or qkvg_w.shape[1] % 16 != 0
         ):
+            self._clear_ppu_w8a8_qkvgbfa()
             return
 
         from sglang.kernels.ops.quantization.fp8_kernel import (
@@ -2876,14 +3011,42 @@ class KimiK3DeltaAttention(nn.Module):
         )
 
         with torch.no_grad():
-            fa_q, fa_s = sglang_per_token_quant_fp8(fa_w.data.contiguous())
-            b_q, b_s = sglang_per_token_quant_fp8(b_w.data.contiguous())
+            fa_src = (
+                fa_w.data.contiguous()
+                if fa_w.device == qkvg_w.device
+                else fa_w.data.to(device=qkvg_w.device).contiguous()
+            )
+            b_src = (
+                b_w.data.contiguous()
+                if b_w.device == qkvg_w.device
+                else b_w.data.to(device=qkvg_w.device).contiguous()
+            )
+            fa_q, fa_s = sglang_per_token_quant_fp8(fa_src)
+            b_q, b_s = sglang_per_token_quant_fp8(b_src)
             qkv_end = self.split_sizes[0]
             qkvg_end = sum(self.split_sizes)
             n_fa = fa_q.shape[0]
             n_b = b_q.shape[0]
             total_rows = qkvg_end + n_fa + n_b
             pad_rows = (-total_rows) % 64
+            expected_shape = (total_rows + pad_rows, qkvg_w.shape[1])
+
+            if (
+                self._ppu_qkvgbfa_w is not None
+                and self._ppu_qkvgbfa_scale is not None
+                and tuple(self._ppu_qkvgbfa_w.shape) == expected_shape
+            ):
+                # In-place refresh across update_weights_from_disk so captured
+                # CUDA graphs retain valid pointers and observe updated f_a/b.
+                self._ppu_qkvgbfa_w[:qkvg_end].copy_(qkvg_w)
+                self._ppu_qkvgbfa_w[qkvg_end : qkvg_end + n_fa].copy_(fa_q)
+                self._ppu_qkvgbfa_w[qkvg_end + n_fa : total_rows].copy_(b_q)
+                self._ppu_qkvgbfa_scale[:qkvg_end].copy_(qkvg_s.reshape(-1, 1))
+                self._ppu_qkvgbfa_scale[qkvg_end : qkvg_end + n_fa].copy_(fa_s)
+                self._ppu_qkvgbfa_scale[qkvg_end + n_fa : total_rows].copy_(b_s)
+                self._bfa_w = None
+                return
+
             weights = [qkvg_w, fa_q, b_q]
             scales = [qkvg_s.reshape(-1, 1), fa_s, b_s]
             if pad_rows:
@@ -2900,15 +3063,20 @@ class KimiK3DeltaAttention(nn.Module):
                 qkvg_end + n_fa,
                 qkvg_end + n_fa + n_b,
             )
-            # Repoint fused_qkvg_proj to a contiguous view and drop redundant
-            # BF16 _bfa_w storage so VRAM does not grow.
-            self.fused_qkvg_proj.weight = nn.Parameter(
-                merged_w[:qkvg_end], requires_grad=False
-            )
+            # Repoint fused_qkvg_proj.weight.data in place (preserving the
+            # Parameter instance and its weight_loader attribute for reloads)
+            # and clear self._bfa_w so forward_qkvbfg_fused uses the fused FP8
+            # weight (f_a_proj/b_proj retain their BF16 views for disk reloads).
+            self.fused_qkvg_proj.weight.data = merged_w[:qkvg_end]
             self.fused_qkvg_proj._buffers["channel_scale"] = merged_s[
                 :qkvg_end
             ].view_as(qkvg_s)
             self._bfa_w = None
+            self._ppu_qkvgbfa_checked = True
+            print_info_once(
+                "Built SAIL W8A8 fused KDA qkvgbfa projection "
+                f"(shape={tuple(merged_w.shape)}, splits={self._ppu_qkvgbfa_sizes})"
+            )
 
     def _prepare_fused_decode(self) -> None:
         """Static inputs for the fused KDA decode kernel
@@ -3062,16 +3230,15 @@ class KimiK3DeltaAttention(nn.Module):
     ):
         if self.use_full_rank_gate:
             if (
-                is_sail()
-                and envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()
-                and not getattr(self, "_ppu_qkvgbfa_checked", False)
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                self._ppu_qkvgbfa_checked = True
-                self._try_build_ppu_w8a8_qkvgbfa()
-            if getattr(self, "_ppu_qkvgbfa_w", None) is not None and (
-                prequantized is not None
-                or (hidden_states is not None and hidden_states.dtype == torch.bfloat16)
+                getattr(self, "_ppu_qkvgbfa_w", None) is not None
+                and not get_forward().sp_active
+                and (
+                    prequantized is not None
+                    or (
+                        hidden_states is not None
+                        and hidden_states.dtype == torch.bfloat16
+                    )
+                )
             ):
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
                 from sglang.kernels.ops.quantization.fp8_kernel import (
@@ -3343,9 +3510,14 @@ class KimiK3DeltaAttention(nn.Module):
             if prequantized_input is not None
             else (hidden_states.shape[0] if hidden_states is not None else 0)
         )
+        overlap_fb_input_ok = prequantized_input is not None or (
+            hidden_states is not None and hidden_states.dtype == torch.bfloat16
+        )
+        sp_active = bool(get_forward().sp_active)
         overlap_fb_prefill = (
             is_sail()
             and cp_active
+            and not sp_active
             and envs.SGLANG_SAIL_KDA_PREFILL_OVERLAP_FB.get()
             and not forward_batch.forward_mode.is_decode()
             and not forward_batch.forward_mode.is_target_verify()
@@ -3356,12 +3528,32 @@ class KimiK3DeltaAttention(nn.Module):
             and self._ppu_qkvgbfa_w is not None
             and self._bfa_alt_stream is not None
             and not defer_f_b
+            and not is_in_breakable_cuda_graph()
+            and overlap_fb_input_ok
             and in_rows > 0
         )
+        overlap_fb_verify = (
+            not overlap_fb_prefill
+            and is_sail()
+            and not sp_active
+            and envs.SGLANG_SAIL_KDA_DECODE_OVERLAP.get()
+            and not cp_active
+            and forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_idle()
+            and (self.do_fuse_qkvbfg or self.use_full_rank_gate)
+            and self.use_full_rank_gate
+            and self._ppu_qkvgbfa_w is not None
+            and self._bfa_alt_stream is not None
+            and not defer_f_b
+            and not is_in_breakable_cuda_graph()
+            and overlap_fb_input_ok
+            and in_rows > 0
+        )
+        overlap_fb = overlap_fb_prefill or overlap_fb_verify
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
                 hidden_states,
-                defer_f_b=(defer_f_b or overlap_fb_prefill),
+                defer_f_b=(defer_f_b or overlap_fb),
                 prequantized=prequantized_input,
                 cp_rank_major_info=cp_rank_major_info,
             )
@@ -3371,7 +3563,7 @@ class KimiK3DeltaAttention(nn.Module):
             )
 
         if not forward_batch.logical_forward_mode.is_decode():
-            if not overlap_fb_prefill:
+            if not overlap_fb:
                 forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim))
                 forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
@@ -3404,6 +3596,17 @@ class KimiK3DeltaAttention(nn.Module):
                 self._bfa_f_b_w,
                 True,
             )
+        elif overlap_fb_verify:
+            # Fork alt_stream during target_verify so f_b_proj overlaps with
+            # causal_conv1d_verify in kda_backend._finish_deferred_fb_overlap.
+            fb_alt = self._bfa_alt_stream
+            fb_alt.wait_stream(torch.cuda.current_stream())
+            fb_alt_active = fb_alt
+            self.attn._k3_deferred_fb_overlap = (
+                fb_alt,
+                forget_gate,
+                self._bfa_f_b_w,
+            )
         if cp_rank_major_info is not None:
             self.attn._k3_cp_rank_major_info = cp_rank_major_info
 
@@ -3423,6 +3626,9 @@ class KimiK3DeltaAttention(nn.Module):
             if getattr(self.attn, "_k3_deferred_fb_overlap_prefill", None) is not None:
                 self.attn._k3_deferred_fb_overlap_prefill = None
                 need_fb_join = True
+            if getattr(self.attn, "_k3_deferred_fb_overlap", None) is not None:
+                self.attn._k3_deferred_fb_overlap = None
+                need_fb_join = True
             if fb_alt_active is not None and (need_fb_join or not attn_ok):
                 torch.cuda.current_stream().wait_stream(fb_alt_active)
             if fused_onorm:
@@ -3431,8 +3637,11 @@ class KimiK3DeltaAttention(nn.Module):
             if defer_f_b:
                 self.attn._k3_deferred_f_b = False
 
-        o_proj_is_fp8 = cp_interleave and is_sail() and _is_sail_online_fp8_linear(
-            self.o_proj
+        o_proj_is_fp8 = (
+            cp_interleave
+            and is_sail()
+            and not get_forward().sp_active
+            and _is_sail_online_fp8_linear(self.o_proj)
         )
         fuse_cp_fp8 = o_proj_is_fp8 and envs.SGLANG_SAIL_FUSE_INTERLEAVE_QUANT_FP8.get()
         if not fused_onorm:
@@ -3662,6 +3871,15 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._gate_bs_limit = (
                 _k3_side_stream_max_tokens() if self._gate_alt_stream is not None else 0
             )
+            self._gate_overlap_verify_160 = (
+                is_sail()
+                and self.use_dsa
+                and envs.SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_OVERLAP.get()
+            )
+            self._gate_overlap_verify_160_late = (
+                self._gate_overlap_verify_160
+                and envs.SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_LATE.get()
+            )
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
             _orig_o_proj_forward = self.o_proj.forward
@@ -3727,15 +3945,29 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return AttnForwardMethod.MLA
         return method
 
-    def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
+    def _fork_output_gate(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+    ) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        rows = hidden_states.shape[0]
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
             # Keep the fork and join within one capture segment.
             and not is_in_breakable_cuda_graph()
-            and (0 < hidden_states.shape[0] <= self._gate_bs_limit)
+            and (
+                0 < rows <= self._gate_bs_limit
+                or (
+                    self._gate_overlap_verify_160
+                    and 24 <= rows <= 1536
+                    and (rows % 8) == 0
+                    and forward_batch is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                )
+            )
         ):
             alt = self._gate_alt_stream
             alt.wait_stream(torch.cuda.current_stream())
@@ -3749,9 +3981,12 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return mono_output_gate_hip(pre, alt)
         if alt is None:
             return self.g_proj(hidden_states)[0]
+        cur_stream = torch.cuda.current_stream()
+        hidden_states.record_stream(alt)
         with torch.cuda.stream(alt):
             gate, _ = self.g_proj(hidden_states)
-        torch.cuda.current_stream().wait_stream(alt)
+        gate.record_stream(cur_stream)
+        cur_stream.wait_stream(alt)
         return gate
 
     def forward(
@@ -3764,10 +3999,46 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
-            self._fork_output_gate(hidden_states)
-        return super().forward(
-            positions, hidden_states, forward_batch, zero_allocator, **kwargs
-        )
+            rows = hidden_states.shape[0]
+            if (
+                self._gate_overlap_verify_160_late
+                and 24 <= rows <= 1536
+                and (rows % 8) == 0
+                and forward_batch.forward_mode.is_target_verify()
+                and self._gate_alt_stream is not None
+                and get_is_capture_mode()
+                and not is_in_breakable_cuda_graph()
+            ):
+                # Capture the fork after QKV and the indexer, just before MLA core.
+                self._gate_pending_stream = None
+                try:
+                    state = self.forward_prepare(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        **kwargs,
+                    )
+                    self._fork_output_gate(hidden_states, forward_batch)
+                    return self.forward_core(state)
+                finally:
+                    self._gate_hidden_states = None
+                    if self._gate_pending_stream is not None:
+                        torch.cuda.current_stream().wait_stream(
+                            self._gate_pending_stream
+                        )
+                        self._gate_pending_stream = None
+            self._fork_output_gate(hidden_states, forward_batch)
+        try:
+            return super().forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
+        finally:
+            if self.use_output_gate:
+                self._gate_hidden_states = None
+                if self._gate_pending_stream is not None:
+                    torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
+                    self._gate_pending_stream = None
 
     def forward_pre_o_proj(
         self,
@@ -4088,9 +4359,7 @@ class KimiK3DecoderLayer(nn.Module):
             (ffn, self.post_attention_layernorm),
         )
 
-    def _ppu_o_proj_rs_ffn_read(
-        self, hidden_states, residual, forward_batch, norm
-    ):
+    def _ppu_o_proj_rs_ffn_read(self, hidden_states, residual, forward_batch, norm):
         """ReadoutFusion for fused o_proj GEMM+RS: o_proj already completed the
         attention-TP reduce-scatter onto this rank's shard, so slice residual if
         unsharded and run the local AttnRes + post-attention norm directly."""
@@ -4098,9 +4367,7 @@ class KimiK3DecoderLayer(nn.Module):
         if call is None or call.shard_lo < 0 or self._attn_bank_state is None:
             return None
         if residual is not None and residual.shape[0] != hidden_states.shape[0]:
-            residual = residual[
-                call.shard_lo : call.shard_lo + hidden_states.shape[0]
-            ]
+            residual = residual[call.shard_lo : call.shard_lo + hidden_states.shape[0]]
         return self._attn_bank_state.update_and_read_ffn_input(
             hidden_states, residual, norm
         )
@@ -4188,18 +4455,12 @@ class KimiK3DecoderLayer(nn.Module):
         self, forward_batch: ForwardBatch
     ) -> Tuple[str, Optional[Tuple[int, int, int]]]:
         """Select optional SAIL quant-before-AG format for KDA ``attn_boundary.prepare``."""
-        if not (is_sail() and isinstance(self.self_attn, KimiK3DeltaAttention)):
+        if (
+            not (is_sail() and isinstance(self.self_attn, KimiK3DeltaAttention))
+            or get_forward().sp_active
+        ):
             return "", None
         attn = self.self_attn
-        if (
-            envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()
-            and attn.use_full_rank_gate
-            and not attn._ppu_qkvgbfa_checked
-            and not get_is_capture_mode()
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            attn._ppu_qkvgbfa_checked = True
-            attn._try_build_ppu_w8a8_qkvgbfa()
 
         cp_active = is_cp_active(forward_batch)
         want_cp_fp8_in = (
@@ -4244,7 +4505,7 @@ class KimiK3DecoderLayer(nn.Module):
                 return "sail_cp_fp8_seq", None
             if (
                 _is_sail_online_fp8_linear(attn.fused_qkvg_proj)
-                and not (get_forward().sp_active and attn.fused_qkvg_proj.tp_size > 1)
+                and not get_forward().sp_active
             ):
                 return "sail_cp_fp8_seq_with_bf16", None
 
@@ -4286,7 +4547,7 @@ class KimiK3DecoderLayer(nn.Module):
             and self.mlp.gate_up_proj.bias is None
             and self.mlp.down_proj.bias is None
             and _is_sail_online_fp8_linear(self.mlp.gate_up_proj)
-            and not (get_forward().sp_active and self.mlp.gate_up_proj.tp_size > 1)
+            and not get_forward().sp_active
             and boundary_uses_attn_cp_gather(self.ffn_boundary, forward_batch)
         ):
             return ""
@@ -4634,27 +4895,55 @@ class KimiK3LinearModel(nn.Module):
                         self.start_layer - 1, hidden_states, forward_batch
                     )
                 )
-        for i in range(self.start_layer, self.end_layer):
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = self.layers[i](
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                    capture_gathered=(
-                        aux_hidden_states
-                        if captures_at_input and i - 1 in captures
-                        else None
-                    ),
-                )
-            if (
-                not captures_at_input
-                and i in captures
-                and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
+        _ultra_ep_ctx_set = False
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_ULTRA_EP_PPU.get()
+            and bool(get_forward().is_extend_in_batch)
+        ):
+            from sglang.srt.layers.moe.ppu_mega_moe_ultra_ep import (
+                set_prefill_global_tokens,
+            )
+
+            g_counts = getattr(forward_batch, "global_num_tokens_cpu", None)
+            if g_counts:
+                g_tokens = int(sum(g_counts))
+            elif (
+                get_parallel().attn_dp_size == 1
+                and get_parallel().attn_cp_size == 1
+                and not get_forward().sp_active
+                and getattr(forward_batch, "extend_num_tokens", None) is not None
             ):
-                aux_hidden_states.append(
-                    self._dspark_capture_stream(i, hidden_states, forward_batch)
-                )
+                g_tokens = int(forward_batch.extend_num_tokens)
+            else:
+                g_tokens = None
+            set_prefill_global_tokens(g_tokens)
+            _ultra_ep_ctx_set = True
+        try:
+            for i in range(self.start_layer, self.end_layer):
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    hidden_states = self.layers[i](
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        zero_allocator=zero_allocator,
+                        capture_gathered=(
+                            aux_hidden_states
+                            if captures_at_input and i - 1 in captures
+                            else None
+                        ),
+                    )
+                if (
+                    not captures_at_input
+                    and i in captures
+                    and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
+                ):
+                    aux_hidden_states.append(
+                        self._dspark_capture_stream(i, hidden_states, forward_batch)
+                    )
+        finally:
+            if _ultra_ep_ctx_set:
+                set_prefill_global_tokens(None)
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:
@@ -4805,6 +5094,9 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
 
             sail_enable_kimi_dense_fp8(self.model.layers)
+            for layer in self.model.layers:
+                if isinstance(getattr(layer, "self_attn", None), KimiK3DeltaAttention):
+                    layer.self_attn._register_ppu_w8a8_qkvgbfa_hook()
             self._in_memory_weight_update_error = SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
             self._weight_export_error = SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR
         self._pending_mega_moe_load_barrier = (
@@ -4814,7 +5106,11 @@ class KimiK3LinearForCausalLM(nn.Module):
             and get_parallel().moe_ep_size > 1
             and get_exec().moe.elastic_ep_backend is None
         )
-        if is_sail() and envs.SGLANG_SAIL_K31_FUSE_O_PROJ_RS.get():
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_K31_FUSE_O_PROJ_RS.get()
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+        ):
             k31_ppu_gemm_rs.initialize_model(self.model)
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
@@ -4924,12 +5220,20 @@ class KimiK3LinearForCausalLM(nn.Module):
             and is_sail()
             and cp_gather_last_tokens_enabled()
         ):
-            can_compact = (
-                envs.SGLANG_SAIL_CP_COMPACT_LAST_TOKENS.get()
-                and isinstance(hidden_states, torch.Tensor)
+            can_last_tokens_only = (
+                isinstance(hidden_states, torch.Tensor)
                 and not getattr(forward_batch, "attn_tp_sequence_sharded", False)
                 and not get_forward().sp_active
                 and getattr(forward_batch, "dp_local_num_tokens", None) is None
+                and getattr(forward_batch, "_original_forward_mode", None)
+                != ForwardMode.IDLE
+                and can_cp_gather_last_tokens(
+                    forward_batch, capture_aux_hidden_states=False
+                )
+            )
+            can_compact = (
+                envs.SGLANG_SAIL_CP_COMPACT_LAST_TOKENS.get()
+                and can_last_tokens_only
                 and not getattr(
                     self.logits_processor,
                     "do_tensor_parallel_all_gather_dp_attn",
@@ -4937,11 +5241,6 @@ class KimiK3LinearForCausalLM(nn.Module):
                 )
                 and getattr(self.logits_processor, "expected_aux_hidden_states", None)
                 is None
-                and getattr(forward_batch, "_original_forward_mode", None)
-                != ForwardMode.IDLE
-                and can_cp_gather_last_tokens(
-                    forward_batch, capture_aux_hidden_states=False
-                )
             )
             if can_compact:
                 from sglang.srt.layers.logits_processor import LogitsMetadata
@@ -4969,16 +5268,19 @@ class KimiK3LinearForCausalLM(nn.Module):
                     logits_meta,
                     None,
                 )
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream, last_tokens_only=True
-            )
-            return self.logits_processor(
-                logits_input_ids,
-                hidden_states,
-                self.lm_head,
-                forward_batch,
-                None,
-            )
+            if can_last_tokens_only and not getattr(
+                self.logits_processor, "keep_last_hidden_states", False
+            ):
+                hidden_states = cp_gather_after_forward(
+                    hidden_states, forward_batch, stream, last_tokens_only=True
+                )
+                return self.logits_processor(
+                    logits_input_ids,
+                    hidden_states,
+                    self.lm_head,
+                    forward_batch,
+                    None,
+                )
 
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         if aux_hidden_states is not None:
@@ -5387,6 +5689,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                     bias.data = bias.data.to(torch.float32)
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
+                layer.self_attn._register_ppu_w8a8_qkvgbfa_hook()
+                layer.self_attn._try_build_ppu_w8a8_qkvgbfa()
                 layer.self_attn._prepare_fused_decode()
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)

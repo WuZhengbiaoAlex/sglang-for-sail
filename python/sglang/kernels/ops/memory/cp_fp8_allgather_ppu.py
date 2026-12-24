@@ -6,19 +6,18 @@ buffer (`[physical_rank_len, (H + 16) // 2]`) containing `[FP8 E4M3 | FP32 scale
 halving CP AllGather wire volume and cutting quantization work by `cp_size`x
 while preserving bit-exact FP8 output and scales.
 
-Controlled by `SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER` (default `"1"` on PPU).
+Controlled by `SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER` (default disabled `"0"`).
 """
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -27,21 +26,21 @@ _SCALE_PAD_BYTES = 16
 
 
 def cp_quant_before_allgather_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get()
 
 
 def decode_sp_quant_before_allgather_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_DECODE_QUANT_BEFORE_AG", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_DECODE_QUANT_BEFORE_AG.get()
 
 
 def decode_sp_quant_before_allgather_min_rows() -> int:
-    raw = os.environ.get("SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS", "32").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 32
+    from sglang.srt.environ import envs
+
+    return max(1, int(envs.SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS.get()))
 
 
 def cp_quant_before_allgather_covered(x: torch.Tensor) -> bool:

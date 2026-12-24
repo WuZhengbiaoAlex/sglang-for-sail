@@ -383,19 +383,48 @@ class KimiLinearCacheParams(BaseLinearStateParams):
         return True
 
 
-def sail_kda_replayssm_native_enabled(cache_params: BaseLinearStateParams) -> bool:
+def sail_kda_replayssm_native_enabled(
+    cache_params: BaseLinearStateParams,
+    *,
+    speculative_num_draft_tokens: Optional[int] = None,
+) -> bool:
     """Whether SAIL KDA ReplaySSM uses the native FP32-record TC-WY path.
 
-    Restricted to SAIL + KDA + BF16 temporal state + opt-in
-    ``SGLANG_SAIL_KDA_VERIFY_TC_WY > 0`` so FP32 SSM keeps using
-    ``pla.decode.kda_mtp_sglang`` untouched and default ``TC_WY=0`` preserves
-    stock behavior.
+    Restricted to SAIL + KDA + BF16 temporal state + head_dim=128 +
+    equal K/V head counts + draft length <= 8 + opt-in
+    ``SGLANG_SAIL_KDA_VERIFY_TC_WY > 0`` so unsupported shapes and FP32 SSM
+    keep using ``pla.decode.kda_mtp_sglang`` untouched and default ``TC_WY=0``
+    preserves stock behavior.
     """
     from sglang.srt.utils.device import is_sail
 
-    return bool(
+    if not (
         is_sail()
         and cache_params.is_kda
         and cache_params.dtype.temporal == torch.bfloat16
         and envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get() > 0
+    ):
+        return False
+    shape = getattr(cache_params, "shape", None)
+    if shape is None:
+        return False
+    draft_tokens = speculative_num_draft_tokens
+    if draft_tokens is None:
+        try:
+            from sglang.srt.runtime_context import get_spec
+
+            draft_tokens = get_spec().speculative_num_draft_tokens
+        except Exception:
+            return False
+    nh = getattr(shape, "num_heads", None)
+    nkh = getattr(shape, "num_k_heads", None)
+    nspec = int(getattr(shape, "num_spec", 0) or 0)
+    return bool(
+        getattr(shape, "head_dim", None) == 128
+        and getattr(shape, "head_k_dim", None) == 128
+        and isinstance(nh, int)
+        and nh > 0
+        and nh == nkh
+        and 0 <= nspec <= 8
+        and (draft_tokens is None or 1 <= int(draft_tokens) <= 8)
     )

@@ -1,5 +1,3 @@
-#include <mutex>
-#include <climits>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -11,8 +9,11 @@
 #include <sgl_kernel/warp.cuh>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 
 #ifndef USE_ROCM
 #include <cuda_pipeline.h>
@@ -28,6 +29,13 @@ namespace sglang {
 
 constexpr uint32_t kPerTokenQuantWarpSize = 32;
 constexpr uint32_t kPerTokenQuantTokensPerCTA = 8;
+
+inline bool ptq_ranges_overlap(const void* p1, size_t b1, const void* p2, size_t b2) {
+  if (b1 == 0 || b2 == 0) return false;
+  const uintptr_t a0 = reinterpret_cast<uintptr_t>(p1);
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(p2);
+  return (a0 < b0) ? ((b0 - a0) < b1) : ((a0 - b0) < b2);
+}
 
 #ifndef USE_ROCM
 // Match AOT's 16/8/4-element chunks using at most 128-bit memory transactions.
@@ -95,7 +103,6 @@ per_token_quant_store_fp32(const PerTokenQuantVector<T, kVecSize>& input_vec, fl
   }
 }
 #endif
-
 
 // Exact 0-ULP IEEE-754 RN helpers avoiding FP32 division slow-path libcalls on PPU.
 // Proof: neither x / 448 (448 = 7 * 64) nor 1 / s (for any 24-bit significand) can
@@ -168,22 +175,13 @@ __device__ __forceinline__ uint32_t ptq_bf16x2_max(uint32_t a, uint32_t b) {
   const __nv_bfloat162 ca = *reinterpret_cast<const __nv_bfloat162*>(&a);
   const __nv_bfloat162 cb = *reinterpret_cast<const __nv_bfloat162*>(&b);
   const __nv_bfloat162 res = __floats2bfloat162_rn(
-      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)),
-      fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
+      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)), fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
   return *reinterpret_cast<const uint32_t*>(&res);
 #endif
 }
 
-inline bool ptq_ranges_overlap(const void* p1, size_t b1, const void* p2, size_t b2) {
-  if (b1 == 0 || b2 == 0) return false;
-  const uintptr_t a0 = reinterpret_cast<uintptr_t>(p1);
-  const uintptr_t b0 = reinterpret_cast<uintptr_t>(p2);
-  return (a0 < b0) ? ((b0 - a0) < b1) : ((a0 - b0) < b2);
-}
-
 inline uint32_t ptq_div_ceil_u32(uint32_t n, uint32_t d) {
-  return static_cast<uint32_t>((static_cast<uint64_t>(n) + static_cast<uint64_t>(d) - 1ULL) /
-                               static_cast<uint64_t>(d));
+  return static_cast<uint32_t>((static_cast<uint64_t>(n) + static_cast<uint64_t>(d) - 1ULL) / static_cast<uint64_t>(d));
 }
 
 struct ScopedCudaDevice {
@@ -237,7 +235,6 @@ __device__ __forceinline__ uint4 ptq_quant_bf16x16_to_e4m3_u4(uint4 v0, uint4 v1
   out.w = static_cast<uint32_t>(cvt2(v1.z)) | (static_cast<uint32_t>(cvt2(v1.w)) << 16);
   return out;
 }
-
 
 template <typename T, typename DST_DTYPE, int kVecSize>
 SGL_DEVICE void per_token_quant_store(
@@ -747,7 +744,7 @@ __global__ __launch_bounds__(256) void per_token_quant_fp8_bf16_warp_reg_kernel(
   const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = ptq_exact_div_e4m3_max(amax);
   if (lane == 0) output_s[row] = scale;
-  const float scale_inv = (scale == 0.0f) ? 0.0f : ptq_exact_rcp_f32(scale);
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int p = 0; p < kMaxPairs; ++p) {
@@ -804,12 +801,13 @@ __global__ __launch_bounds__(kThreads) void per_token_quant_fp8_bf16_cta_reg_ker
   __syncthreads();
   uint32_t row_max = sm_max[0];
 #pragma unroll
-  for (int w = 1; w < kWarps; ++w) row_max = ptq_bf16x2_max(row_max, sm_max[w]);
+  for (int w = 1; w < kWarps; ++w)
+    row_max = ptq_bf16x2_max(row_max, sm_max[w]);
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&row_max);
   const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = ptq_exact_div_e4m3_max(amax);
   if (tid == 0) output_s[row] = scale;
-  const float scale_inv = (scale == 0.0f) ? 0.0f : ptq_exact_rcp_f32(scale);
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int p = 0; p < kMaxPairs; ++p) {
@@ -845,8 +843,7 @@ bool launch_per_token_quant_fp8_persistent(
   static std::unordered_map<uint64_t, CachedPersistCfg> cfg_cache;
   static std::unordered_map<uint64_t, size_t> smem_hwm_cache;
   const uint64_t cache_key =
-      (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) |
-      static_cast<uint64_t>(hidden_dim);
+      (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) | static_cast<uint64_t>(hidden_dim);
   CachedPersistCfg cfg{};
   {
     std::lock_guard<std::mutex> lock(cfg_mu);
@@ -867,13 +864,12 @@ bool launch_per_token_quant_fp8_persistent(
         const size_t smem = stride * cta;
         if (smem > static_cast<size_t>(max_smem)) return;
         const uint64_t hwm_key =
-            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) |
-            static_cast<uint64_t>(cta);
+            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) | static_cast<uint64_t>(cta);
         auto hwm_it = smem_hwm_cache.find(hwm_key);
         const size_t cur_hwm = (hwm_it != smem_hwm_cache.end()) ? hwm_it->second : 0;
         if (smem > cur_hwm) {
-          if (cudaFuncSetAttribute(
-                  kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess) {
+          if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
+              cudaSuccess) {
             (void)cudaGetLastError();
             return;
           }
@@ -899,8 +895,8 @@ bool launch_per_token_quant_fp8_persistent(
   const int best_blocks = cfg.best_blocks;
   const size_t best_smem = cfg.best_smem;
   if (best_score == 0) return false;
-  const uint32_t grid = std::min(sm_count * static_cast<uint32_t>(best_blocks),
-                                 ptq_div_ceil_u32(num_tokens, static_cast<uint32_t>(best_cta)));
+  const uint32_t grid = std::min(
+      sm_count * static_cast<uint32_t>(best_blocks), ptq_div_ceil_u32(num_tokens, static_cast<uint32_t>(best_cta)));
   // Use the selected typed kernel with the JIT stream and launch error checking.
   auto launch = [&](auto kernel) {
     host::LaunchKernel(grid, best_cta * kPerTokenQuantWarpSize, device, best_smem)(
@@ -920,33 +916,43 @@ bool launch_per_token_quant_fp8_persistent(
   return true;
 }
 
-
 template <typename T, int kVecSize>
 void launch_per_token_quant_fp8(
     DLDevice device, const T* input, fp8_e4m3_t* output_q, float* output_s, uint32_t hidden_dim, uint32_t num_tokens) {
   constexpr uint32_t kBlockSize = 256;
   const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
-#if defined(SGL_PER_TOKEN_QUANT_SAIL) && SGL_CUDA_ARCH >= 890
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_REG) && SGL_CUDA_ARCH >= 890
   if constexpr (std::is_same_v<T, __nv_bfloat16> && kVecSize == 16) {
     const bool aligned16 =
-        ((reinterpret_cast<uintptr_t>(input) % 16u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u);
+        ((reinterpret_cast<uintptr_t>(input) % 16u) == 0u) && ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u);
     if (aligned16 && hidden_dim <= 8192u && num_tokens <= static_cast<uint32_t>(INT32_MAX)) {
       if (hidden_dim <= 1024u) {
         if (num_tokens < sm_count * 4u) {
           host::LaunchKernel(num_tokens, 64, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<64, 1>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         } else {
           const uint32_t grid = ptq_div_ceil_u32(num_tokens, kPerTokenQuantTokensPerCTA);
           if (hidden_dim <= 512u) {
             host::LaunchKernel(grid, 256, device)(
                 per_token_quant_fp8_bf16_warp_reg_kernel<1>,
-                input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
           } else {
             host::LaunchKernel(grid, 256, device)(
                 per_token_quant_fp8_bf16_warp_reg_kernel<2>,
-                input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
           }
         }
         return;
@@ -957,42 +963,69 @@ void launch_per_token_quant_fp8(
           if (hidden_dim <= 1536u) {
             host::LaunchKernel(grid, 256, device)(
                 per_token_quant_fp8_bf16_warp_reg_kernel<3>,
-                input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
           } else {
             host::LaunchKernel(grid, 256, device)(
                 per_token_quant_fp8_bf16_warp_reg_kernel<4>,
-                input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
           }
         } else {
           host::LaunchKernel(num_tokens, 128, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<128, 1>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         }
         return;
       }
       // Wave-aligned CTA occupancy selection: 128t fits up to 16 CTAs/SM in 1 wave
       // when num_tokens falls in the 1-to-2 wave cliff of 256t (sm_count*8 < M <= sm_count*16).
-      const bool use_128t =
-          (num_tokens > sm_count * 8u) && (num_tokens <= sm_count * 16u);
+      const bool use_128t = (num_tokens > sm_count * 8u) && (num_tokens <= sm_count * 16u);
       if (hidden_dim <= 4096u) {
         if (use_128t) {
           host::LaunchKernel(num_tokens, 128, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<128, 2>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         } else {
           host::LaunchKernel(num_tokens, 256, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<256, 1>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         }
       } else {
         if (use_128t) {
           host::LaunchKernel(num_tokens, 128, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<128, 4>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         } else {
           host::LaunchKernel(num_tokens, 256, device)(
               per_token_quant_fp8_bf16_cta_reg_kernel<256, 2>,
-              input, output_q, output_s, static_cast<int64_t>(hidden_dim), static_cast<int64_t>(num_tokens));
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
         }
       }
       return;
@@ -1475,8 +1508,7 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
       (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u)
       << "per_token_quant_fp8: misaligned input or output_s pointer";
   const uint64_t elems = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(hidden_dim);
-  CHECK_HOST(elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)))
-      << "per_token_quant_fp8: byte span overflow";
+  CHECK_HOST(elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T))) << "per_token_quant_fp8: byte span overflow";
   const size_t in_bytes = static_cast<size_t>(elems) * sizeof(T);
   const size_t oq_bytes = static_cast<size_t>(elems) * sizeof(fp8_e4m3_t);
   const size_t os_bytes = static_cast<size_t>(num_tokens) * sizeof(float);
@@ -1640,9 +1672,8 @@ __global__ void per_token_quant_fp8_interleave_persistent_kernel(
   const int32_t num_vec_elems = hidden_dim / kVecSize;
 
   for (int64_t token_id = first_token; token_id < output_rows; token_id += stride) {
-    const int64_t src_row = kToRankMajor
-                                ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
-                                : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+    const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                         : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
     DST_DTYPE* token_output = output_q + token_id * hidden_dim;
     if (src_row >= input_rows) {
       if (lane_id == 0) output_s[token_id] = 0.0f;
@@ -1740,7 +1771,7 @@ __global__ void per_token_quant_fp8_interleave_persistent_kernel(
 
     const float scale = ptq_exact_div_e4m3_max(warp_max_result);
     if (lane_id == 0) output_s[token_id] = scale;
-    const float scale_inv = (scale > 1e-37f) ? ptq_exact_rcp_f32(scale) : 0.f;
+    const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.f;
 
     for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
       vec_t input_vec;
@@ -1777,9 +1808,8 @@ __global__ void per_token_quant_fp8_interleave_small_kernel(
   if (token_id >= output_rows) return;
   const int tid = threadIdx.x;
   const int block_dim = blockDim.x;
-  const int64_t src_row = kToRankMajor
-                              ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
-                              : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+  const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                       : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
   DST_DTYPE* token_output = output_q + token_id * hidden_dim;
   const int32_t num_vec_elems = hidden_dim / kVecSize;
   using vec_t = PerTokenQuantVector<T, kVecSize>;
@@ -1815,7 +1845,7 @@ __global__ void per_token_quant_fp8_interleave_small_kernel(
   }
   __syncthreads();
   const float scale = block_max_shared;
-  const float scale_inv = (scale > 1e-37f) ? ptq_exact_rcp_f32(scale) : 0.f;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.f;
 
   for (int32_t i = tid; i < num_vec_elems; i += block_dim) {
     vec_t input_vec;
@@ -1854,9 +1884,8 @@ bool launch_per_token_quant_fp8_interleave_persistent(
   // Monotonic per-(device_id, cta) high-water mark for MaxDynamicSharedMemorySize
   // so misses on smaller hidden_dim never clobber a larger cached hidden_dim downward.
   static std::unordered_map<uint64_t, size_t> smem_hwm_cache;
-  const uint64_t cache_key =
-      (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) |
-      static_cast<uint64_t>(static_cast<uint32_t>(hidden_dim));
+  const uint64_t cache_key = (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(hidden_dim));
   CachedInterleaveCfg cfg{};
   {
     std::lock_guard<std::mutex> lock(cfg_mu);
@@ -1877,15 +1906,12 @@ bool launch_per_token_quant_fp8_interleave_persistent(
         const size_t smem = stride * cta;
         if (smem > static_cast<size_t>(max_smem)) return;
         const uint64_t hwm_key =
-            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) |
-            static_cast<uint64_t>(cta);
+            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) | static_cast<uint64_t>(cta);
         auto hwm_it = smem_hwm_cache.find(hwm_key);
         const size_t cur_hwm = (hwm_it != smem_hwm_cache.end()) ? hwm_it->second : 0;
         if (smem > cur_hwm) {
-          if (cudaFuncSetAttribute(
-                  kernel,
-                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(smem)) != cudaSuccess) {
+          if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
+              cudaSuccess) {
             (void)cudaGetLastError();
             return;
           }
@@ -1900,9 +1926,12 @@ bool launch_per_token_quant_fp8_interleave_persistent(
           cfg.best_smem = smem;
         }
       };
-      consider(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU, kToRankMajor, kWriteRaw>, 2);
-      consider(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU, kToRankMajor, kWriteRaw>, 4);
-      consider(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU, kToRankMajor, kWriteRaw>, 8);
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU, kToRankMajor, kWriteRaw>, 2);
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU, kToRankMajor, kWriteRaw>, 4);
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU, kToRankMajor, kWriteRaw>, 8);
       cfg_cache.emplace(cache_key, cfg);
     }
   }
@@ -1911,8 +1940,8 @@ bool launch_per_token_quant_fp8_interleave_persistent(
   const int best_blocks = cfg.best_blocks;
   const size_t best_smem = cfg.best_smem;
   if (best_score == 0) return false;
-  const uint32_t grid = std::min(sm_count * static_cast<uint32_t>(best_blocks),
-                                 ptq_div_ceil_u32(output_rows, static_cast<uint32_t>(best_cta)));
+  const uint32_t grid = std::min(
+      sm_count * static_cast<uint32_t>(best_blocks), ptq_div_ceil_u32(output_rows, static_cast<uint32_t>(best_cta)));
   auto launch = [&](auto kernel) {
     host::LaunchKernel(grid, best_cta * kPerTokenQuantWarpSize, device, best_smem)(
         kernel,
@@ -1959,9 +1988,8 @@ __global__ __launch_bounds__(kThreads) void per_token_quant_fp8_interleave_bf16_
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
   const int64_t num_u4_fp8 = hidden_dim >> 4;
-  const int64_t src_row = kToRankMajor
-                              ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
-                              : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+  const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                       : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
   uint8_t* dst = reinterpret_cast<uint8_t*>(output_q) + token_id * hidden_dim;
 
   if (src_row >= input_rows) {
@@ -2011,12 +2039,13 @@ __global__ __launch_bounds__(kThreads) void per_token_quant_fp8_interleave_bf16_
   __syncthreads();
   uint32_t row_max = sm_max[0];
 #pragma unroll
-  for (int w = 1; w < kWarps; ++w) row_max = ptq_bf16x2_max(row_max, sm_max[w]);
+  for (int w = 1; w < kWarps; ++w)
+    row_max = ptq_bf16x2_max(row_max, sm_max[w]);
   const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&row_max);
   const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
   const float scale = ptq_exact_div_e4m3_max(amax);
   if (tid == 0) output_s[token_id] = scale;
-  const float scale_inv = (scale > 1e-37f) ? ptq_exact_rcp_f32(scale) : 0.0f;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
 
 #pragma unroll
   for (int p = 0; p < kMaxPairs; ++p) {
@@ -2045,38 +2074,64 @@ void launch_per_token_quant_fp8_interleave(
     int64_t cp_size,
     int64_t rank_rows) {
   const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
-#if defined(SGL_PER_TOKEN_QUANT_SAIL) && SGL_CUDA_ARCH >= 890
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_REG) && SGL_CUDA_ARCH >= 890
   if constexpr (std::is_same_v<T, __nv_bfloat16> && kVecSize == 16) {
-    const bool aligned16 =
-        (input_rows == 0u || (reinterpret_cast<uintptr_t>(input) % 16u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u) &&
-        (!kWriteRaw || ((reinterpret_cast<uintptr_t>(output_raw) % 16u) == 0u));
+    const bool aligned16 = (input_rows == 0u || (reinterpret_cast<uintptr_t>(input) % 16u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u) &&
+                           (!kWriteRaw || ((reinterpret_cast<uintptr_t>(output_raw) % 16u) == 0u));
     if (aligned16 && hidden_dim > 1024u && hidden_dim <= 8192u && output_rows <= static_cast<uint32_t>(INT32_MAX)) {
-      const bool use_128t =
-          (output_rows > sm_count * 8u) && (output_rows <= sm_count * 16u);
+      const bool use_128t = (output_rows > sm_count * 8u) && (output_rows <= sm_count * 16u);
       if (hidden_dim <= 4096u) {
         if (use_128t) {
           host::LaunchKernel(output_rows, 128, device)(
               per_token_quant_fp8_interleave_bf16_reg_kernel<128, 2, kToRankMajor, kWriteRaw>,
-              input, output_q, output_s, output_raw, static_cast<int64_t>(hidden_dim),
-              static_cast<int64_t>(input_rows), static_cast<int64_t>(output_rows), cp_size, rank_rows);
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
         } else {
           host::LaunchKernel(output_rows, 256, device)(
               per_token_quant_fp8_interleave_bf16_reg_kernel<256, 1, kToRankMajor, kWriteRaw>,
-              input, output_q, output_s, output_raw, static_cast<int64_t>(hidden_dim),
-              static_cast<int64_t>(input_rows), static_cast<int64_t>(output_rows), cp_size, rank_rows);
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
         }
       } else {
         if (use_128t) {
           host::LaunchKernel(output_rows, 128, device)(
               per_token_quant_fp8_interleave_bf16_reg_kernel<128, 4, kToRankMajor, kWriteRaw>,
-              input, output_q, output_s, output_raw, static_cast<int64_t>(hidden_dim),
-              static_cast<int64_t>(input_rows), static_cast<int64_t>(output_rows), cp_size, rank_rows);
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
         } else {
           host::LaunchKernel(output_rows, 256, device)(
               per_token_quant_fp8_interleave_bf16_reg_kernel<256, 2, kToRankMajor, kWriteRaw>,
-              input, output_q, output_s, output_raw, static_cast<int64_t>(hidden_dim),
-              static_cast<int64_t>(input_rows), static_cast<int64_t>(output_rows), cp_size, rank_rows);
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
         }
       }
       return;
@@ -2088,11 +2143,31 @@ void launch_per_token_quant_fp8_interleave(
   if (use_large_batch && kVecSize == 16) {
     if (hidden_dim % 1024 == 0) {
       if (launch_per_token_quant_fp8_interleave_persistent<T, true, kToRankMajor, kWriteRaw>(
-              device, input, output_q, output_s, output_raw, hidden_dim, input_rows, output_rows, cp_size, rank_rows, sm_count))
+              device,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              hidden_dim,
+              input_rows,
+              output_rows,
+              cp_size,
+              rank_rows,
+              sm_count))
         return;
     } else {
       if (launch_per_token_quant_fp8_interleave_persistent<T, false, kToRankMajor, kWriteRaw>(
-              device, input, output_q, output_s, output_raw, hidden_dim, input_rows, output_rows, cp_size, rank_rows, sm_count))
+              device,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              hidden_dim,
+              input_rows,
+              output_rows,
+              cp_size,
+              rank_rows,
+              sm_count))
         return;
     }
   }
@@ -2140,9 +2215,9 @@ void per_token_quant_fp8_interleave_impl(
       << "per_token_quant_fp8_interleave: hidden_dim must be positive and divisible by 4";
   CHECK_HOST(cp_size > 0 && rank_rows > 0 && rank_rows <= INT64_MAX / cp_size)
       << "per_token_quant_fp8_interleave: invalid cp_size/rank_rows";
-  CHECK_HOST(MIn.unwrap() >= 0 && MOut.unwrap() >= 0 &&
-             MOut.unwrap() <= cp_size * rank_rows &&
-             MIn.unwrap() <= INT32_MAX && MOut.unwrap() <= INT32_MAX && K.unwrap() <= INT32_MAX)
+  CHECK_HOST(
+      MIn.unwrap() >= 0 && MOut.unwrap() >= 0 && MOut.unwrap() <= cp_size * rank_rows && MIn.unwrap() <= INT32_MAX &&
+      MOut.unwrap() <= INT32_MAX && K.unwrap() <= INT32_MAX)
       << "per_token_quant_fp8_interleave: dimensions exceed valid CP/int32 limits";
   if (MOut.unwrap() == 0) return;
 
@@ -2152,45 +2227,62 @@ void per_token_quant_fp8_interleave_impl(
   const void* in_ptr = input.data_ptr();
   void* oq_ptr = output_q.data_ptr();
   void* os_ptr = output_s.data_ptr();
-  CHECK_HOST((input_rows == 0 || in_ptr != nullptr) && oq_ptr != nullptr && os_ptr != nullptr &&
-             (!kWriteRaw || output_raw_ptr != nullptr))
+  CHECK_HOST(
+      (input_rows == 0 || in_ptr != nullptr) && oq_ptr != nullptr && os_ptr != nullptr &&
+      (!kWriteRaw || output_raw_ptr != nullptr))
       << "per_token_quant_fp8_interleave: null tensor data pointer";
   constexpr size_t kMinInAlign = 4u * sizeof(T);
-  CHECK_HOST((input_rows == 0 || (reinterpret_cast<uintptr_t>(in_ptr) % kMinInAlign) == 0u) &&
-             (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u &&
-             (!kWriteRaw || (reinterpret_cast<uintptr_t>(output_raw_ptr) % alignof(T)) == 0u))
+  CHECK_HOST(
+      (input_rows == 0 || (reinterpret_cast<uintptr_t>(in_ptr) % kMinInAlign) == 0u) &&
+      (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u &&
+      (!kWriteRaw || (reinterpret_cast<uintptr_t>(output_raw_ptr) % alignof(T)) == 0u))
       << "per_token_quant_fp8_interleave: misaligned tensor pointer";
   const uint64_t in_elems = static_cast<uint64_t>(input_rows) * static_cast<uint64_t>(hidden_dim);
   const uint64_t out_elems = static_cast<uint64_t>(output_rows) * static_cast<uint64_t>(hidden_dim);
-  CHECK_HOST(in_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)) &&
-             out_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)))
+  CHECK_HOST(
+      in_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)) &&
+      out_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)))
       << "per_token_quant_fp8_interleave: byte span overflow";
   const size_t in_bytes = static_cast<size_t>(in_elems) * sizeof(T);
   const size_t oq_bytes = static_cast<size_t>(out_elems) * sizeof(fp8_e4m3_t);
   const size_t os_bytes = static_cast<size_t>(output_rows) * sizeof(float);
   const size_t raw_bytes = kWriteRaw ? (static_cast<size_t>(out_elems) * sizeof(T)) : 0;
-  CHECK_HOST(!ptq_ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) &&
-             !ptq_ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
-             !ptq_ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes) &&
-             (!kWriteRaw ||
-              (!ptq_ranges_overlap(output_raw_ptr, raw_bytes, in_ptr, in_bytes) &&
-               !ptq_ranges_overlap(output_raw_ptr, raw_bytes, oq_ptr, oq_bytes) &&
-               !ptq_ranges_overlap(output_raw_ptr, raw_bytes, os_ptr, os_bytes))))
+  CHECK_HOST(
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes) &&
+      (!kWriteRaw || (!ptq_ranges_overlap(output_raw_ptr, raw_bytes, in_ptr, in_bytes) &&
+                      !ptq_ranges_overlap(output_raw_ptr, raw_bytes, oq_ptr, oq_bytes) &&
+                      !ptq_ranges_overlap(output_raw_ptr, raw_bytes, os_ptr, os_bytes))))
       << "per_token_quant_fp8_interleave: buffers must not alias";
 
-#define DISPATCH_INTERLEAVE_VEC(VEC)                                                                         \
-  do {                                                                                                       \
-    if (to_rank_major) {                                                                                     \
-      launch_per_token_quant_fp8_interleave<T, VEC, true, kWriteRaw>(                                        \
-          device.unwrap(), static_cast<const T*>(input.data_ptr()),                                          \
-          static_cast<fp8_e4m3_t*>(output_q.data_ptr()), static_cast<float*>(output_s.data_ptr()),           \
-          output_raw_ptr, hidden_dim, input_rows, output_rows, cp_size, rank_rows);                          \
-    } else {                                                                                                 \
-      launch_per_token_quant_fp8_interleave<T, VEC, false, kWriteRaw>(                                       \
-          device.unwrap(), static_cast<const T*>(input.data_ptr()),                                          \
-          static_cast<fp8_e4m3_t*>(output_q.data_ptr()), static_cast<float*>(output_s.data_ptr()),           \
-          output_raw_ptr, hidden_dim, input_rows, output_rows, cp_size, rank_rows);                          \
-    }                                                                                                        \
+#define DISPATCH_INTERLEAVE_VEC(VEC)                                   \
+  do {                                                                 \
+    if (to_rank_major) {                                               \
+      launch_per_token_quant_fp8_interleave<T, VEC, true, kWriteRaw>(  \
+          device.unwrap(),                                             \
+          static_cast<const T*>(input.data_ptr()),                     \
+          static_cast<fp8_e4m3_t*>(output_q.data_ptr()),               \
+          static_cast<float*>(output_s.data_ptr()),                    \
+          output_raw_ptr,                                              \
+          hidden_dim,                                                  \
+          input_rows,                                                  \
+          output_rows,                                                 \
+          cp_size,                                                     \
+          rank_rows);                                                  \
+    } else {                                                           \
+      launch_per_token_quant_fp8_interleave<T, VEC, false, kWriteRaw>( \
+          device.unwrap(),                                             \
+          static_cast<const T*>(input.data_ptr()),                     \
+          static_cast<fp8_e4m3_t*>(output_q.data_ptr()),               \
+          static_cast<float*>(output_s.data_ptr()),                    \
+          output_raw_ptr,                                              \
+          hidden_dim,                                                  \
+          input_rows,                                                  \
+          output_rows,                                                 \
+          cp_size,                                                     \
+          rank_rows);                                                  \
+    }                                                                  \
   } while (0)
 
   const bool in_aligned16 = (input_rows == 0u) || ((reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u);
@@ -2230,6 +2322,5 @@ void per_token_quant_fp8_interleave_dual(
       input, output_q, output_s, &output_raw, cp_size, rank_rows, to_rank_major);
 }
 #endif
-
 
 }  // namespace sglang

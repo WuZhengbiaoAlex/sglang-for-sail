@@ -16,20 +16,21 @@
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
 #include <type_traits>
 
 namespace sglang::causal_conv1d_split_qkv_ppu {
 
-constexpr int kBlockD = 128;      // 32 lanes * 4 channels = 128 channels/warp
-constexpr int kWarps = 4;         // 128 threads/CTA
-constexpr int kWarpTokens = 32;   // 32 tokens per warp
+constexpr int kBlockD = 128;                         // 32 lanes * 4 channels = 128 channels/warp
+constexpr int kWarps = 4;                            // 128 threads/CTA
+constexpr int kWarpTokens = 32;                      // 32 tokens per warp
 constexpr int kTokensPerCTA = kWarps * kWarpTokens;  // 128 tokens/CTA
 constexpr int kPadSlotId = -1;
 
@@ -60,9 +61,8 @@ struct FastDivMod32 {
     fm.is_pow2 = 0u;
     const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(divisor - 1u));
     // Overflow-free Granlund-Montgomery multiplier: avoids UB from 1ULL << (32+l) when l == 32.
-    const uint64_t rem = (l == 32u)
-        ? (0x100000000ULL - static_cast<uint64_t>(divisor))
-        : ((1ULL << l) - static_cast<uint64_t>(divisor));
+    const uint64_t rem =
+        (l == 32u) ? (0x100000000ULL - static_cast<uint64_t>(divisor)) : ((1ULL << l) - static_cast<uint64_t>(divisor));
     const uint64_t m = ((rem << 32) / static_cast<uint64_t>(divisor)) + 1ULL;
     fm.mul = static_cast<uint32_t>(m);
     fm.shift = l;
@@ -162,13 +162,8 @@ __device__ __forceinline__ float silu_f32(float v) {
 }
 
 template <typename WeightT>
-__device__ __forceinline__ void load_weights_4ch(
-    const void* __restrict__ weight_raw,
-    int32_t d_col,
-    float4& w0,
-    float4& w1,
-    float4& w2,
-    float4& w3) {
+__device__ __forceinline__ void
+load_weights_4ch(const void* __restrict__ weight_raw, int32_t d_col, float4& w0, float4& w1, float4& w2, float4& w3) {
   if constexpr (std::is_same_v<WeightT, float>) {
     const float* wp = static_cast<const float*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
     float4 r0 = *reinterpret_cast<const float4*>(wp + 0);
@@ -180,8 +175,7 @@ __device__ __forceinline__ void load_weights_4ch(
     w2 = make_float4(r0.z, r1.z, r2.z, r3.z);
     w3 = make_float4(r0.w, r1.w, r2.w, r3.w);
   } else {
-    const __nv_bfloat16* wp =
-        static_cast<const __nv_bfloat16*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
+    const __nv_bfloat16* wp = static_cast<const __nv_bfloat16*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
     float4 r0 = u2_to_f4(ld_u2(wp + 0));
     float4 r1 = u2_to_f4(ld_u2(wp + 4));
     float4 r2 = u2_to_f4(ld_u2(wp + 8));
@@ -205,8 +199,7 @@ __device__ __forceinline__ float4 load_bias_4ch(const void* __restrict__ bias_ra
 }
 
 template <typename WeightT, typename BiasT, bool kHasBias, bool kHasInit, bool kSilu, int kCpMode>
-__global__ __launch_bounds__(128) void causal_conv1d_split_qkv_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(128) void causal_conv1d_split_qkv_kernel(const __grid_constant__ Params p) {
   const int32_t seq_idx = static_cast<int32_t>(blockIdx.z);
   if (seq_idx >= p.num_seqs) return;
 
@@ -395,80 +388,85 @@ void run(
     int32_t cp_rank_major_size) {
   using namespace host;
 
-  RuntimeCheck(x.ndim() == 2 && weight.ndim() == 2 && conv_states.ndim() == 3 &&
-                   cache_indices.ndim() == 1 && query_start_loc.ndim() == 1 &&
-                   q_out.ndim() == 2 && k_out.ndim() == 2 && v_out.ndim() == 2,
-               "causal_conv1d_split_qkv_ppu: invalid tensor ranks");
+  RuntimeCheck(
+      x.ndim() == 2 && weight.ndim() == 2 && conv_states.ndim() == 3 && cache_indices.ndim() == 1 &&
+          query_start_loc.ndim() == 1 && q_out.ndim() == 2 && k_out.ndim() == 2 && v_out.ndim() == 2,
+      "causal_conv1d_split_qkv_ppu: invalid tensor ranks");
   const auto dev = x.device();
-  RuntimeCheck(dev.device_type == kDLCUDA &&
-                   weight.device().device_type == kDLCUDA && weight.device().device_id == dev.device_id &&
-                   conv_states.device().device_type == kDLCUDA && conv_states.device().device_id == dev.device_id &&
-                   cache_indices.device().device_type == kDLCUDA && cache_indices.device().device_id == dev.device_id &&
-                   query_start_loc.device().device_type == kDLCUDA && query_start_loc.device().device_id == dev.device_id &&
-                   q_out.device().device_type == kDLCUDA && q_out.device().device_id == dev.device_id &&
-                   k_out.device().device_type == kDLCUDA && k_out.device().device_id == dev.device_id &&
-                   v_out.device().device_type == kDLCUDA && v_out.device().device_id == dev.device_id,
-               "causal_conv1d_split_qkv_ppu: all tensors must be on the same CUDA device");
-  RuntimeCheck(is_type<bf16_t>(x.dtype()) && is_type<bf16_t>(conv_states.dtype()) &&
-                   is_type<bf16_t>(q_out.dtype()) && is_type<bf16_t>(k_out.dtype()) &&
-                   is_type<bf16_t>(v_out.dtype()),
-               "causal_conv1d_split_qkv_ppu: x, conv_states, and q/k/v outputs must be BF16");
-  RuntimeCheck(is_type<int32_t>(cache_indices.dtype()) && is_type<int32_t>(query_start_loc.dtype()) &&
-                   cache_indices.is_contiguous() && query_start_loc.is_contiguous(),
-               "causal_conv1d_split_qkv_ppu: cache_indices and query_start_loc must be contiguous int32");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && weight.device().device_type == kDLCUDA &&
+          weight.device().device_id == dev.device_id && conv_states.device().device_type == kDLCUDA &&
+          conv_states.device().device_id == dev.device_id && cache_indices.device().device_type == kDLCUDA &&
+          cache_indices.device().device_id == dev.device_id && query_start_loc.device().device_type == kDLCUDA &&
+          query_start_loc.device().device_id == dev.device_id && q_out.device().device_type == kDLCUDA &&
+          q_out.device().device_id == dev.device_id && k_out.device().device_type == kDLCUDA &&
+          k_out.device().device_id == dev.device_id && v_out.device().device_type == kDLCUDA &&
+          v_out.device().device_id == dev.device_id,
+      "causal_conv1d_split_qkv_ppu: all tensors must be on the same CUDA device");
+  RuntimeCheck(
+      is_type<bf16_t>(x.dtype()) && is_type<bf16_t>(conv_states.dtype()) && is_type<bf16_t>(q_out.dtype()) &&
+          is_type<bf16_t>(k_out.dtype()) && is_type<bf16_t>(v_out.dtype()),
+      "causal_conv1d_split_qkv_ppu: x, conv_states, and q/k/v outputs must be BF16");
+  RuntimeCheck(
+      is_type<int32_t>(cache_indices.dtype()) && is_type<int32_t>(query_start_loc.dtype()) &&
+          cache_indices.is_contiguous() && query_start_loc.is_contiguous(),
+      "causal_conv1d_split_qkv_ppu: cache_indices and query_start_loc must be contiguous int32");
 
   const int32_t input_tokens = static_cast<int32_t>(x.size(0));
   const int32_t out_tokens = static_cast<int32_t>(q_out.size(0));
   const int32_t num_seqs = static_cast<int32_t>(query_start_loc.size(0)) - 1;
   if (input_tokens == 0 || out_tokens == 0 || num_seqs <= 0 || max_seqlen <= 0) return;
 
-  RuntimeCheck(cache_indices.size(0) >= num_seqs,
-               "causal_conv1d_split_qkv_ppu: cache_indices too short for num_seqs");
+  RuntimeCheck(cache_indices.size(0) >= num_seqs, "causal_conv1d_split_qkv_ppu: cache_indices too short for num_seqs");
   const int32_t D = q_dim + k_dim + v_dim;
-  RuntimeCheck(q_dim >= 0 && k_dim >= 0 && v_dim >= 0 && D > 0,
-               "causal_conv1d_split_qkv_ppu: invalid q/k/v dims");
+  RuntimeCheck(q_dim >= 0 && k_dim >= 0 && v_dim >= 0 && D > 0, "causal_conv1d_split_qkv_ppu: invalid q/k/v dims");
   RuntimeCheck(x.size(1) == D, "causal_conv1d_split_qkv_ppu: x.size(1) mismatch");
-  RuntimeCheck(q_out.size(0) == out_tokens && k_out.size(0) == out_tokens && v_out.size(0) == out_tokens &&
-                   q_out.size(1) == q_dim && k_out.size(1) == k_dim && v_out.size(1) == v_dim &&
-                   out_tokens <= input_tokens,
-               "causal_conv1d_split_qkv_ppu: output shape mismatch");
+  RuntimeCheck(
+      q_out.size(0) == out_tokens && k_out.size(0) == out_tokens && v_out.size(0) == out_tokens &&
+          q_out.size(1) == q_dim && k_out.size(1) == k_dim && v_out.size(1) == v_dim && out_tokens <= input_tokens,
+      "causal_conv1d_split_qkv_ppu: output shape mismatch");
   RuntimeCheck(weight.size(0) == D && weight.size(1) == 4, "causal_conv1d_split_qkv_ppu: weight must be [D, 4]");
-  RuntimeCheck(conv_states.size(1) == 3 && conv_states.size(2) == D,
-               "causal_conv1d_split_qkv_ppu: conv_states must be [slots, 3, D]");
-  RuntimeCheck((q_dim % kBlockD) == 0 && (k_dim % kBlockD) == 0 && (v_dim % kBlockD) == 0,
-               "causal_conv1d_split_qkv_ppu: q/k/v dims must be multiples of 128");
-  RuntimeCheck(x.stride(1) == 1 && (x.stride(0) % 4) == 0 &&
-                   (reinterpret_cast<uintptr_t>(x.data_ptr()) % 8u) == 0u,
-               "causal_conv1d_split_qkv_ppu: x must be 8B-aligned with inner stride 1 and row stride % 4 == 0");
-  RuntimeCheck(conv_states.stride(2) == 1 && (conv_states.stride(1) % 4) == 0 &&
-                   (conv_states.stride(0) % 4) == 0 &&
-                   (reinterpret_cast<uintptr_t>(conv_states.data_ptr()) % 8u) == 0u,
-               "causal_conv1d_split_qkv_ppu: conv_states must be 8B-aligned with strides % 4 == 0");
-  RuntimeCheck(q_out.stride(1) == 1 && (q_out.stride(0) % 4) == 0 && q_out.stride(0) >= q_dim &&
-                   k_out.stride(1) == 1 && (k_out.stride(0) % 4) == 0 && k_out.stride(0) >= k_dim &&
-                   v_out.stride(1) == 1 && (v_out.stride(0) % 4) == 0 && v_out.stride(0) >= v_dim &&
-                   (reinterpret_cast<uintptr_t>(q_out.data_ptr()) % 8u) == 0u &&
-                   (reinterpret_cast<uintptr_t>(k_out.data_ptr()) % 8u) == 0u &&
-                   (reinterpret_cast<uintptr_t>(v_out.data_ptr()) % 8u) == 0u,
-               "causal_conv1d_split_qkv_ppu: q/k/v outputs must be inner-contiguous, 8B-aligned, with row stride % 4 == 0");
+  RuntimeCheck(
+      conv_states.size(1) == 3 && conv_states.size(2) == D,
+      "causal_conv1d_split_qkv_ppu: conv_states must be [slots, 3, D]");
+  RuntimeCheck(
+      (q_dim % kBlockD) == 0 && (k_dim % kBlockD) == 0 && (v_dim % kBlockD) == 0,
+      "causal_conv1d_split_qkv_ppu: q/k/v dims must be multiples of 128");
+  RuntimeCheck(
+      x.stride(1) == 1 && (x.stride(0) % 4) == 0 && (reinterpret_cast<uintptr_t>(x.data_ptr()) % 8u) == 0u,
+      "causal_conv1d_split_qkv_ppu: x must be 8B-aligned with inner stride 1 and row stride % 4 == 0");
+  RuntimeCheck(
+      conv_states.stride(2) == 1 && (conv_states.stride(1) % 4) == 0 && (conv_states.stride(0) % 4) == 0 &&
+          (reinterpret_cast<uintptr_t>(conv_states.data_ptr()) % 8u) == 0u,
+      "causal_conv1d_split_qkv_ppu: conv_states must be 8B-aligned with strides % 4 == 0");
+  RuntimeCheck(
+      q_out.stride(1) == 1 && (q_out.stride(0) % 4) == 0 && q_out.stride(0) >= q_dim && k_out.stride(1) == 1 &&
+          (k_out.stride(0) % 4) == 0 && k_out.stride(0) >= k_dim && v_out.stride(1) == 1 &&
+          (v_out.stride(0) % 4) == 0 && v_out.stride(0) >= v_dim &&
+          (reinterpret_cast<uintptr_t>(q_out.data_ptr()) % 8u) == 0u &&
+          (reinterpret_cast<uintptr_t>(k_out.data_ptr()) % 8u) == 0u &&
+          (reinterpret_cast<uintptr_t>(v_out.data_ptr()) % 8u) == 0u,
+      "causal_conv1d_split_qkv_ppu: q/k/v outputs must be inner-contiguous, 8B-aligned, with row stride % 4 == 0");
   const bool w_fp32_chk = (weight.dtype().code == kDLFloat && weight.dtype().bits == 32);
-  RuntimeCheck((w_fp32_chk || is_type<bf16_t>(weight.dtype())) && weight.is_contiguous() &&
-                   (reinterpret_cast<uintptr_t>(weight.data_ptr()) % (w_fp32_chk ? 16u : 8u)) == 0u,
-               "causal_conv1d_split_qkv_ppu: weight must be contiguous BF16/FP32 and vector-aligned");
+  RuntimeCheck(
+      (w_fp32_chk || is_type<bf16_t>(weight.dtype())) && weight.is_contiguous() &&
+          (reinterpret_cast<uintptr_t>(weight.data_ptr()) % (w_fp32_chk ? 16u : 8u)) == 0u,
+      "causal_conv1d_split_qkv_ppu: weight must be contiguous BF16/FP32 and vector-aligned");
   if (has_bias) {
     const bool b_fp32_chk = (bias.dtype().code == kDLFloat && bias.dtype().bits == 32);
-    RuntimeCheck(bias.ndim() == 1 && bias.size(0) == D &&
-                     bias.device().device_type == kDLCUDA && bias.device().device_id == dev.device_id &&
-                     (b_fp32_chk || is_type<bf16_t>(bias.dtype())) && bias.is_contiguous() &&
-                     (reinterpret_cast<uintptr_t>(bias.data_ptr()) % (b_fp32_chk ? 16u : 8u)) == 0u,
-                 "causal_conv1d_split_qkv_ppu: bias must be contiguous BF16/FP32 [D] on same CUDA device and vector-aligned");
+    RuntimeCheck(
+        bias.ndim() == 1 && bias.size(0) == D && bias.device().device_type == kDLCUDA &&
+            bias.device().device_id == dev.device_id && (b_fp32_chk || is_type<bf16_t>(bias.dtype())) &&
+            bias.is_contiguous() && (reinterpret_cast<uintptr_t>(bias.data_ptr()) % (b_fp32_chk ? 16u : 8u)) == 0u,
+        "causal_conv1d_split_qkv_ppu: bias must be contiguous BF16/FP32 [D] on same CUDA device and vector-aligned");
   }
   if (has_init) {
-    RuntimeCheck(has_initial_state.ndim() == 1 && has_initial_state.size(0) >= num_seqs &&
-                     has_initial_state.device().device_type == kDLCUDA &&
-                     has_initial_state.device().device_id == dev.device_id &&
-                     has_initial_state.is_contiguous() && has_initial_state.dtype().bits == 8,
-                 "causal_conv1d_split_qkv_ppu: has_initial_state must be contiguous 1-byte [>=num_seqs] on same CUDA device");
+    RuntimeCheck(
+        has_initial_state.ndim() == 1 && has_initial_state.size(0) >= num_seqs &&
+            has_initial_state.device().device_type == kDLCUDA &&
+            has_initial_state.device().device_id == dev.device_id && has_initial_state.is_contiguous() &&
+            has_initial_state.dtype().bits == 8,
+        "causal_conv1d_split_qkv_ppu: has_initial_state must be contiguous 1-byte [>=num_seqs] on same CUDA device");
   }
 
   int cp_mode = 0;
@@ -477,8 +475,9 @@ void run(
   uint32_t cp_mask = 0u;
   FastDivMod32 cp_fm{};
   if (cp_rank_major_size > 1) {
-    RuntimeCheck((input_tokens % cp_rank_major_size) == 0,
-                 "causal_conv1d_split_qkv_ppu: rank-major input rows must be divisible by cp_rank_major_size");
+    RuntimeCheck(
+        (input_tokens % cp_rank_major_size) == 0,
+        "causal_conv1d_split_qkv_ppu: rank-major input rows must be divisible by cp_rank_major_size");
     cp_rank_rows = input_tokens / cp_rank_major_size;
     const uint32_t cp_u32 = static_cast<uint32_t>(cp_rank_major_size);
     if ((cp_u32 & (cp_u32 - 1u)) == 0u) {
@@ -520,6 +519,9 @@ void run(
 
   const uint32_t grid_t = static_cast<uint32_t>((max_seqlen + kTokensPerCTA - 1) / kTokensPerCTA);
   const uint32_t grid_d = static_cast<uint32_t>(D / kBlockD);
+  RuntimeCheck(
+      grid_t <= 65535u && static_cast<uint32_t>(num_seqs) <= 65535u,
+      "causal_conv1d_split_qkv_ppu: gridDim.y/z exceeds 65535");
   // Put grid_d on blockIdx.x so CTAs covering the same token rows run together
   // for DRAM row-buffer & TLB locality across channels.
   const dim3 grid(grid_d, grid_t, static_cast<uint32_t>(num_seqs));
@@ -539,19 +541,26 @@ void run(
   };
 
   auto dispatch_cp = [&](auto w_tag, auto b_tag, auto hb_tag, auto hi_tag, auto s_tag) {
-    if (cp_mode == 0) launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 0>{});
-    else if (cp_mode == 1) launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 1>{});
-    else launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 2>{});
+    if (cp_mode == 0)
+      launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 0>{});
+    else if (cp_mode == 1)
+      launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 1>{});
+    else
+      launch(w_tag, b_tag, hb_tag, hi_tag, s_tag, std::integral_constant<int, 2>{});
   };
 
   auto dispatch_silu = [&](auto w_tag, auto b_tag, auto hb_tag, auto hi_tag) {
-    if (silu_activation) dispatch_cp(w_tag, b_tag, hb_tag, hi_tag, std::true_type{});
-    else dispatch_cp(w_tag, b_tag, hb_tag, hi_tag, std::false_type{});
+    if (silu_activation)
+      dispatch_cp(w_tag, b_tag, hb_tag, hi_tag, std::true_type{});
+    else
+      dispatch_cp(w_tag, b_tag, hb_tag, hi_tag, std::false_type{});
   };
 
   auto dispatch_init = [&](auto w_tag, auto b_tag, auto hb_tag) {
-    if (has_init) dispatch_silu(w_tag, b_tag, hb_tag, std::true_type{});
-    else dispatch_silu(w_tag, b_tag, hb_tag, std::false_type{});
+    if (has_init)
+      dispatch_silu(w_tag, b_tag, hb_tag, std::true_type{});
+    else
+      dispatch_silu(w_tag, b_tag, hb_tag, std::false_type{});
   };
 
   auto dispatch_bias = [&](auto w_tag) {
@@ -564,8 +573,10 @@ void run(
     }
   };
 
-  if (w_fp32) dispatch_bias(float{});
-  else dispatch_bias(__nv_bfloat16{});
+  if (w_fp32)
+    dispatch_bias(float{});
+  else
+    dispatch_bias(__nv_bfloat16{});
 }
 
 }  // namespace sglang::causal_conv1d_split_qkv_ppu

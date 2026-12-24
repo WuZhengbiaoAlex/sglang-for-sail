@@ -11,7 +11,6 @@ to enable on SM89 PPU).
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,8 +25,9 @@ _ATTN_RES_PPU_H = 7168
 
 
 def attn_res_ppu_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_ATTN_RES_CUDA_JIT", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_ATTN_RES_CUDA_JIT.get()
 
 
 def attn_res_ppu_covered(
