@@ -2,6 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils import is_sail
+
+_IS_SAIL = is_sail()
+
 
 @triton.jit
 def concat_and_cast_mha_k_kernel(
@@ -386,10 +390,10 @@ def absorbed_bmm_concat_cast_q_fp8(
     w_kc: "torch.Tensor",
     q_rope: "torch.Tensor",
     num_heads: int,
-    block_m: int = 128,
-    block_n: int = 64,
+    block_m: int | None = None,
+    block_n: int | None = None,
     variant: str = "auto",
-    num_warps: int = 8,
+    num_warps: int | None = None,
 ):
     """Fused absorbed-q bmm + nope/rope concat + bf16->fp8 cast ("born fp8" q).
 
@@ -419,6 +423,19 @@ def absorbed_bmm_concat_cast_q_fp8(
     num_tokens, _, k_dim = q_nope.shape
     n_dim = w_kc.shape[-1]
     rope_dim = q_rope.shape[-1]
+    if block_m is None or block_n is None or num_warps is None:
+        if _IS_SAIL and num_heads == 96:
+            if num_tokens <= 128:
+                def_bm, def_bn, def_nw = 32, 64, 4
+            elif num_tokens <= 384:
+                def_bm, def_bn, def_nw = 64, 64, 4
+            else:
+                def_bm, def_bn, def_nw = 128, 64, 8
+        else:
+            def_bm, def_bn, def_nw = 128, 64, 8
+        block_m = def_bm if block_m is None else block_m
+        block_n = def_bn if block_n is None else block_n
+        num_warps = def_nw if num_warps is None else num_warps
     assert q_fp8_pad.dtype == torch.float8_e4m3fn
     assert q_nope.dtype == torch.bfloat16 and w_kc.dtype == torch.bfloat16
     assert q_rope.dtype == torch.bfloat16

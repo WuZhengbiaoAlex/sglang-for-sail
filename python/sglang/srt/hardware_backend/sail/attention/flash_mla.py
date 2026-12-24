@@ -23,6 +23,11 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
+from sglang.srt.layers.attention.kimi_dsa_mega import (
+    forward_kimi_mega_dsa_decode,
+    is_kimi_mega_dsa_eligible,
+    should_use_kimi_mega_fp8_epilogue,
+)
 
 try:
     import flash_mla as _flashmla
@@ -482,10 +487,14 @@ def forward_sail_flashmla_sparse_q8_decode(
     q_graph_buf: Optional[torch.Tensor] = None,
     dcp_partial: bool = False,
     attn_sink: Optional[torch.Tensor] = None,
+    kimi_mega_sf_out: Optional[list] = None,
+    allow_kimi_mega_fp8_epilogue: bool = False,
 ):
     """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
     rows = q_all.shape[0]
-    if (
+    if q_all.dtype == torch.float8_e4m3fn and q_all.is_contiguous():
+        q_fp8 = q_all
+    elif (
         q_graph_buf is not None
         and rows <= q_graph_buf.shape[0]
         and q_all.shape[1:] == q_graph_buf.shape[1:]
@@ -494,6 +503,35 @@ def forward_sail_flashmla_sparse_q8_decode(
         q_fp8.copy_(q_all)
     else:
         q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
+
+    if is_kimi_mega_dsa_eligible(
+        q_fp8.shape[1],
+        kv_dim,
+        v_head_dim,
+        is_sail=True,
+        dcp_partial=dcp_partial,
+        has_attn_sink=attn_sink is not None,
+    ):
+        emit_fp8 = should_use_kimi_mega_fp8_epilogue(
+            rows, allow_fp8_epilogue=allow_kimi_mega_fp8_epilogue
+        )
+        o, out_sf, lse = forward_kimi_mega_dsa_decode(
+            q_fp8=q_fp8,
+            kv_cache=kv_cache,
+            indices_2d=page_table_1,
+            kv_dim=kv_dim,
+            sm_scale=sm_scale,
+            v_head_dim=v_head_dim,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            emit_fp8=emit_fp8,
+            convert_lse_base2=dcp_partial,
+        )
+        if kimi_mega_sf_out is not None:
+            kimi_mega_sf_out.clear()
+            if out_sf is not None:
+                kimi_mega_sf_out.append(out_sf)
+        return (o, lse) if dcp_partial else o
 
     o, lse = flash_mla_sparse_quantized_decode_fwd(
         q=q_fp8,

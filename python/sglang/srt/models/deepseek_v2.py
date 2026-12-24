@@ -2705,7 +2705,20 @@ class DeepseekV2AttentionMLA(
         if self.q_b_proj_qrep is not None:
             q = self.q_b_proj_qrep.quant_method.apply(self.q_b_proj_qrep, x)
         else:
-            q = torch.nn.functional.linear(x, self.q_b_proj_qrep_weight)
+            q = None
+            if getattr(self, "_kimi_mega_qb_qrep_fp8", None) is not None:
+                from sglang.srt.layers.attention.kimi_dsa_mega import (
+                    run_kimi_mega_q_b_proj_qrep_fp8,
+                )
+
+                q = run_kimi_mega_q_b_proj_qrep_fp8(self, x)
+            if q is None:
+                if self.q_b_proj_qrep_weight is None:
+                    raise RuntimeError(
+                        "q_b_proj_replicated_forward: FP8 q_b_proj_qrep path "
+                        "returned None after BF16 q_b_proj_qrep_weight was reclaimed."
+                    )
+                q = torch.nn.functional.linear(x, self.q_b_proj_qrep_weight)
         return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
 
     def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:

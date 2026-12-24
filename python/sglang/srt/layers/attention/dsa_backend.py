@@ -354,8 +354,20 @@ def _adjacent_absorbed_q(
     return q_nope.as_strided((num_tokens, num_heads, head_dim), strides)
 
 
-def _flashmla_kv_padded_heads(num_heads: int) -> int:
-    """Use native head counts when the installed SM100 kernel supports them."""
+def _flashmla_kv_padded_heads(num_heads: int, *, kimi_k31: bool = False) -> int:
+    """Use native head counts when the installed kernel supports them."""
+    if (
+        _is_sail
+        and kimi_k31
+        and num_heads == 96
+        and envs.SGLANG_SAIL_KIMI_MEGA_DSA.get()
+    ):
+        from sglang.srt.layers.attention.kimi_dsa_mega import (
+            supports_flashmla_kimi_mega_nope,
+        )
+
+        if supports_flashmla_kimi_mega_nope():
+            return 96
     if _is_cuda and get_platform().is_sm100 and 1 <= num_heads <= 128:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -951,7 +963,9 @@ class DeepseekSparseAttnBackend(
         self.indexer_request_sharding_enabled: bool = (
             _is_sail and envs.SGLANG_SAIL_DSA_VERIFY_TP_SHARD.get()
         )
-        self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
+        self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(
+            self.num_q_heads, kimi_k31=kimi_k31
+        )
         self._trtllm_fused_q = (
             _is_cuda
             and kimi_k31
@@ -983,7 +997,7 @@ class DeepseekSparseAttnBackend(
             self._prims_ts = PrimsTSSparseMLA(torch.device(self.device))
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(
-            self.local_num_q_heads
+            self.local_num_q_heads, kimi_k31=kimi_k31
         )
         self.enable_auto_select_prefill_impl = self.dsa_prefill_impl == "flashmla_auto"
         # The padded q buffer is shared across layers, hence no two-batch overlap below.
@@ -1098,6 +1112,10 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self._sail_q8_q_graph_buf: Optional[torch.Tensor] = None
+        self._sail_q8_born_q_buf: Optional[torch.Tensor] = None
+        self._sail_q8_born_q_stash: Optional[Tuple[torch.Tensor, int]] = None
+        self._kimi_mega_sf_out: list = []
+        self._kimi_mega_allow_fp8_override: Optional[bool] = None
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -2404,6 +2422,16 @@ class DeepseekSparseAttnBackend(
                     dtype=torch.float8_e4m3fn,
                     device=self.device,
                 )
+                if (
+                    envs.SGLANG_SAIL_KIMI_MEGA_DSA.get()
+                    or envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
+                ):
+                    self._q8kv8_born_q_sentinel = torch.full(
+                        (max_num_tokens * self.num_q_heads * self.kv_lora_rank,),
+                        float("nan"),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
             page_table = (
                 None
                 if self.dsa_drop_wide_page_table
@@ -3348,9 +3376,13 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+                q_all = self._sail_q8_prepare_q(
+                    q_all=q_all,
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    layer_id=layer.layer_id,
+                )
                 return self._forward_sail_flashmla_sparse_q8_decode(
                     q_all=q_all,
                     kv_cache=kv_cache,
@@ -3362,6 +3394,8 @@ class DeepseekSparseAttnBackend(
                     and forward_batch.forward_mode.is_target_verify(),
                     attn_sink=attn_sink,
                 )
+            if q_rope is not None:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
 
             # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
             # its padding contract independently of the community helper's
@@ -3733,8 +3767,12 @@ class DeepseekSparseAttnBackend(
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
-            if q_all is None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            q_all = self._sail_q8_prepare_q(
+                q_all=q_all,
+                q_nope=q_nope,
+                q_rope=q_rope,
+                layer_id=layer.layer_id,
+            )
             return self._forward_sail_flashmla_sparse_q8_decode(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -4112,11 +4150,12 @@ class DeepseekSparseAttnBackend(
         """
         numel = num_tokens * num_heads * v_head_dim
         buf = self._q8kv8_born_q_sentinel
-        if buf is None or buf.numel() < numel:
+        if buf is None or buf.numel() < numel or buf.device != device:
             buf = torch.full(
                 (numel,), float("nan"), dtype=torch.bfloat16, device=device
             )
-            self._q8kv8_born_q_sentinel = buf
+            if not torch.cuda.is_current_stream_capturing():
+                self._q8kv8_born_q_sentinel = buf
         return buf[:numel].view(num_tokens, num_heads, v_head_dim)
 
     def _pad_topk_width_buffered(
@@ -4157,6 +4196,114 @@ class DeepseekSparseAttnBackend(
         out = buf[:rows]
         out[:, :width].copy_(topk_indices)
         return out
+
+    def sail_q8_acquire_born_q_buffer(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        dim: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        buf = self._sail_q8_q_graph_buf
+        if (
+            buf is not None
+            and num_tokens <= buf.shape[0]
+            and buf.shape[1] == num_heads
+            and buf.shape[2] == dim
+        ):
+            return buf[:num_tokens]
+        ebuf = self._sail_q8_born_q_buf
+        if (
+            ebuf is None
+            or ebuf.shape[0] < num_tokens
+            or ebuf.shape[1] != num_heads
+            or ebuf.shape[2] != dim
+            or ebuf.device != device
+        ):
+            ebuf = torch.empty(
+                (num_tokens, num_heads, dim),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            if not torch.cuda.is_current_stream_capturing():
+                self._sail_q8_born_q_buf = ebuf
+        return ebuf[:num_tokens]
+
+    def sail_q8_stash_born_q(self, q_fp8: torch.Tensor, layer_id: int) -> None:
+        if self._sail_q8_born_q_stash is not None:
+            raise RuntimeError(
+                "sail_q8 born-fp8 q stash was never consumed "
+                f"(previous layer={self._sail_q8_born_q_stash[1]}, new layer={layer_id})"
+            )
+        self._sail_q8_born_q_stash = (q_fp8, layer_id)
+
+    def sail_q8_clear_born_q_stash(self) -> None:
+        self._sail_q8_born_q_stash = None
+
+    def sail_q8_pop_born_q(
+        self, num_tokens: int, layer_id: int
+    ) -> Optional[torch.Tensor]:
+        stash = self._sail_q8_born_q_stash
+        if stash is None:
+            return None
+        q_fp8, stashed_layer_id = stash
+        self._sail_q8_born_q_stash = None
+        if stashed_layer_id == layer_id and q_fp8.shape[0] == num_tokens:
+            return q_fp8
+        return None
+
+    def _is_born_q_sentinel(self, q_nope: Optional[torch.Tensor]) -> bool:
+        buf = self._q8kv8_born_q_sentinel
+        return (
+            buf is not None
+            and q_nope is not None
+            and q_nope.data_ptr() == buf.data_ptr()
+        )
+
+    def set_kimi_mega_allow_fp8(self, allow: Optional[bool]) -> None:
+        self._kimi_mega_allow_fp8_override = allow
+
+    def pop_kimi_mega_out_sf(self) -> Optional[torch.Tensor]:
+        if not self._kimi_mega_sf_out:
+            return None
+        return self._kimi_mega_sf_out.pop()
+
+    def _sail_q8_prepare_q(
+        self,
+        *,
+        q_all: Optional[torch.Tensor],
+        q_nope: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        layer_id: int,
+    ) -> torch.Tensor:
+        rows = q_all.shape[0] if q_all is not None else q_nope.shape[0]
+        born = self.sail_q8_pop_born_q(rows, layer_id)
+        if born is not None:
+            return born
+        if self._is_born_q_sentinel(q_nope):
+            raise RuntimeError(
+                f"sail_q8 received born-FP8 NaN sentinel without matching stash "
+                f"(layer_id={layer_id}, rows={rows})"
+            )
+        if q_all is not None:
+            return q_all
+        if (
+            (
+                envs.SGLANG_SAIL_KIMI_MEGA_DSA.get()
+                or envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
+            )
+            and q_rope is not None
+            and q_nope.dtype == torch.bfloat16
+            and q_rope.dtype == torch.bfloat16
+        ):
+            q_fp8 = self.sail_q8_acquire_born_q_buffer(
+                rows,
+                q_nope.shape[1],
+                q_nope.shape[2] + q_rope.shape[2],
+                q_nope.device,
+            )
+            return concat_and_cast_q_fp8_heads(q_fp8, q_nope, q_rope)
+        return concat_mla_absorb_q_general(q_nope, q_rope)
 
     def _forward_sail_flashmla_sparse_q8_decode(
         self,
@@ -4199,6 +4346,10 @@ class DeepseekSparseAttnBackend(
             q_graph_buf=self._sail_q8_q_graph_buf,
             dcp_partial=dcp_partial,
             attn_sink=attn_sink,
+            kimi_mega_sf_out=self._kimi_mega_sf_out,
+            allow_kimi_mega_fp8_epilogue=bool(
+                self.kimi_k31 and self._kimi_mega_allow_fp8_override
+            ),
         )
 
     def _forward_flashmla_sparse_q8kv8(
