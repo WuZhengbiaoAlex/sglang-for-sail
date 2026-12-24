@@ -20,6 +20,10 @@ from sglang.srt.layers.attention.dsa_backend import (
     uses_raw_fp8_dsa_kv_layout,
 )
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
+from sglang.srt.layers.attention.kimi_dsa_packed import (
+    is_in_kimi_piecewise_or_breakable_cuda_graph,
+    run_kimi_dsa_packed_input_proj_with_norms,
+)
 from sglang.srt.layers.cp.interleave import (
     DSAInterleaveCPIndexerOverlap,
     is_interleave_extend,
@@ -161,6 +165,17 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
+
+
+def _resolve_dsa_backend(forward_batch: ForwardBatch):
+    backend = getattr(forward_batch, "attn_backend", None)
+    if backend is None:
+        backend = get_attn_backend()
+    if hasattr(backend, "full_attn_backend"):
+        backend = backend.full_attn_backend
+    if hasattr(backend, "_select_backend"):
+        backend = backend._select_backend(forward_batch.forward_mode)
+    return backend
 
 
 def _resolve_flashmla_kv_q_fn(forward_batch: ForwardBatch):
@@ -313,10 +328,15 @@ class DeepseekMLAForwardMixin:
     def _split_q_nope_pe(
         self: DeepseekV2AttentionMLA,
         q: torch.Tensor,
-        latent_cache: torch.Tensor,
+        latent_cache: Optional[torch.Tensor],
+        k_pe_raw: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+        if k_pe_raw is not None:
+            k_pe = k_pe_raw.unsqueeze(1)
+        else:
+            assert latent_cache is not None
+            k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
         return q_nope, q_pe, k_pe
 
     def _make_mla_bmm_fusion_plan(
@@ -500,28 +520,46 @@ class DeepseekMLAForwardMixin:
         k_pe = None
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
+        k_pe_raw: Optional[torch.Tensor] = None
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
+            normed_packed = None
+            if (
+                _is_sail
+                and cp_overlap is None
+                and not get_attn_tp_context().input_scattered
+                and (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    or forward_batch.forward_mode.is_target_verify()
                 )
-            )
-            k_nope = latent_cache[..., : self.kv_lora_rank]
-
-            # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
-                with torch.cuda.stream(self.alt_stream):
-                    k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
+            ):
+                normed_packed = run_kimi_dsa_packed_input_proj_with_norms(
+                    self, hidden_states
+                )
+            if normed_packed is not None:
+                q, k_nope, k_pe_raw = normed_packed
+                latent_cache = None
             else:
-                q = self.q_a_layernorm(q)
-                k_nope = self.kv_a_layernorm(k_nope)
+                q, latent_cache = (
+                    get_attn_tp_context()
+                    .fetch_qkv_latent()
+                    .split(
+                        [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                        dim=-1,
+                    )
+                )
+                k_nope = latent_cache[..., : self.kv_lora_rank]
+
+                # overlap qk norm
+                if self.alt_stream is not None and get_is_capture_mode():
+                    current_stream = torch.cuda.current_stream()
+                    self.alt_stream.wait_stream(current_stream)
+                    q = self.q_a_layernorm(q)
+                    with torch.cuda.stream(self.alt_stream):
+                        k_nope = self.kv_a_layernorm(k_nope)
+                    current_stream.wait_stream(self.alt_stream)
+                else:
+                    q = self.q_a_layernorm(q)
+                    k_nope = self.kv_a_layernorm(k_nope)
 
             # q_lora needed by indexer
             if self.use_dsa:
@@ -554,7 +592,9 @@ class DeepseekMLAForwardMixin:
                     if _alt_qprep_done:
                         return
                     _alt_qprep_done = True
-                    if _dcp_before_mqa_ev is not None:
+                    if _dcp_before_mqa_ev is not None and getattr(
+                        forward_batch, "_dcp_before_mqa_event_recorded", False
+                    ):
                         self.alt_stream.wait_event(_dcp_before_mqa_ev)
                     with torch.cuda.stream(self.alt_stream):
                         k_nope = k_nope.unsqueeze(1)
@@ -564,7 +604,7 @@ class DeepseekMLAForwardMixin:
                             else self.q_b_proj_forward(q)
                         )
                         if self._decode_absorb_on_alt_stream():
-                            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+                            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache, k_pe_raw)
                             w_kc = self.w_kc_qrep if q_replicate_active else self.w_kc
                             flashmla_kv_q = (
                                 _resolve_flashmla_kv_q_fn(forward_batch)
@@ -593,17 +633,105 @@ class DeepseekMLAForwardMixin:
                                 _is_sail
                                 and q_replicate_active
                                 and self.rotary_emb is None
-                                and get_exec().kernel.dsa_decode_backend == "flashmla_sparse_q8"
+                                and get_exec().kernel.dsa_decode_backend
+                                == "flashmla_sparse_q8"
                             ):
-                                from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q_fp8
-                                q_nope_out_alt = torch.bmm(
-                                    q_nope.transpose(0, 1), w_kc
-                                ).transpose(0, 1)
-                                forward_batch._q8kv8_alt_q_fp8 = (
-                                    q_nope_out_alt.shape[0],
-                                    self.layer_id,
-                                    concat_mla_absorb_q_fp8(q_nope_out_alt, q_pe),
+                                # Prefer 1-kernel fused absorbed-bmm + concat + bf16->fp8
+                                # (bit-exact and 1.21x-1.60x faster than 2-kernel bmm + concat).
+                                sail_backend = _resolve_dsa_backend(forward_batch)
+                                can_1k_born_q = (
+                                    envs.SGLANG_SAIL_KIMI_DSA_BORN_Q_1K.get()
+                                    and sail_backend is not None
+                                    and hasattr(
+                                        sail_backend, "sail_q8_acquire_born_q_buffer"
+                                    )
+                                    and getattr(
+                                        sail_backend, "dsa_decode_impl", None
+                                    )
+                                    == "flashmla_sparse_q8"
+                                    and not getattr(
+                                        sail_backend, "dsa_index_kpool", False
+                                    )
+                                    and not getattr(forward_batch, "use_mha", False)
+                                    and not forward_batch.forward_mode.is_idle()
+                                    and fusion_plan is None
+                                    and self.current_attention_backend
+                                    in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+                                    and not self.needs_unfused_mla_qkv
+                                    and not self.use_deep_gemm_bmm
+                                    and llama_4_scaling is None
+                                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                                    and not is_kv_b_lora_active(self)
+                                    and kv_b_lora_correction(self) is None
+                                    and not getattr(forward_batch, "can_run_tbo", False)
+                                    and not hasattr(get_attn_backend(), "primary")
+                                    and not is_in_kimi_piecewise_or_breakable_cuda_graph()
+                                    and q_nope.dtype == torch.bfloat16
+                                    and w_kc.dtype == torch.bfloat16
+                                    and q_pe.dtype == torch.bfloat16
                                 )
+                                if can_1k_born_q:
+                                    num_tokens_alt, num_heads_alt = (
+                                        q_nope.shape[0],
+                                        q_nope.shape[1],
+                                    )
+                                    q_fp8_alt = (
+                                        sail_backend.sail_q8_acquire_born_q_buffer(
+                                            num_tokens_alt,
+                                            num_heads_alt,
+                                            self.kv_lora_rank + self.qk_rope_head_dim,
+                                            q_nope.device,
+                                        )
+                                    )
+                                    if num_heads_alt == 96:
+                                        if num_tokens_alt <= 128:
+                                            bm_alt, bn_alt, nw_alt = 32, 64, 4
+                                        elif num_tokens_alt <= 384:
+                                            bm_alt, bn_alt, nw_alt = 64, 64, 4
+                                        else:
+                                            bm_alt, bn_alt, nw_alt = 128, 64, 8
+                                        absorbed_bmm_concat_cast_q_fp8(
+                                            q_fp8_alt,
+                                            q_nope,
+                                            w_kc,
+                                            q_pe,
+                                            num_heads_alt,
+                                            block_m=bm_alt,
+                                            block_n=bn_alt,
+                                            num_warps=nw_alt,
+                                        )
+                                    else:
+                                        absorbed_bmm_concat_cast_q_fp8(
+                                            q_fp8_alt,
+                                            q_nope,
+                                            w_kc,
+                                            q_pe,
+                                            num_heads_alt,
+                                        )
+                                    sail_backend.sail_q8_stash_born_q(
+                                        q_fp8_alt, self.attn_mqa.layer_id
+                                    )
+                                    q_nope_out_alt = (
+                                        sail_backend.sail_q8_born_q_sentinel(
+                                            num_tokens_alt,
+                                            num_heads_alt,
+                                            self.kv_lora_rank,
+                                            q_nope.device,
+                                        )
+                                    )
+                                else:
+                                    from sglang.kernels.ops.attention.concat_mla import (
+                                        concat_mla_absorb_q_fp8,
+                                    )
+
+                                    q_nope_out_alt = torch.bmm(
+                                        q_nope.transpose(0, 1), w_kc
+                                    ).transpose(0, 1)
+                                    forward_batch._q8kv8_alt_q_fp8 = (
+                                        q_nope_out_alt.shape[0],
+                                        self.layer_id,
+                                        concat_mla_absorb_q_fp8(q_nope_out_alt, q_pe),
+                                    )
                             else:
                                 q_all = q_nope.new_empty(
                                     q_nope.shape[:2]
@@ -628,15 +756,23 @@ class DeepseekMLAForwardMixin:
                     current_stream.wait_stream(self.alt_stream)
 
                 if self.should_run_indexer(prev_topk_indices):
-                    if _is_sail and q_replicate_active and self.dsa_decode_absorb_under_indexer:
+                    if (
+                        _is_sail
+                        and q_replicate_active
+                        and self.dsa_decode_absorb_under_indexer
+                    ):
                         _dcp_before_mqa_ev = torch.cuda.Event()
                         forward_batch._dcp_before_mqa_event = _dcp_before_mqa_ev
+                        forward_batch._dcp_before_mqa_event_recorded = False
                         forward_batch._dcp_pre_merge_hook = _run_alt_qprep_and_join
-                    topk_indices = self.run_mla_indexer(
-                        hidden_states, q_lora, positions, forward_batch
-                    )
-                    forward_batch._dcp_before_mqa_event = None
-                    forward_batch._dcp_pre_merge_hook = None
+                    try:
+                        topk_indices = self.run_mla_indexer(
+                            hidden_states, q_lora, positions, forward_batch
+                        )
+                    finally:
+                        forward_batch._dcp_before_mqa_event = None
+                        forward_batch._dcp_before_mqa_event_recorded = False
+                        forward_batch._dcp_pre_merge_hook = None
                 else:
                     topk_indices = maybe_capture_indexer_topk(
                         self.layer_id, prev_topk_indices
@@ -658,7 +794,7 @@ class DeepseekMLAForwardMixin:
                 # Hoist these above the DSA indexer split op so the indexer
                 # and the composite bmm+attention split op are adjacent in FX.
                 if fuse_bmm_attention:
-                    q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+                    q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache, k_pe_raw)
                     fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
 
                 # Q8KV8 q-prep/indexer overlap (opt-in): the born-fp8 q-prep
@@ -685,7 +821,7 @@ class DeepseekMLAForwardMixin:
                         forward_batch, llama_4_scaling
                     )
                     if _born_backend_early is not None:
-                        q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+                        q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache, k_pe_raw)
                         q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
                         _q_fp8 = _born_backend_early.q8kv8_acquire_born_q_buffer(
                             q_nope.shape[0],
@@ -736,7 +872,7 @@ class DeepseekMLAForwardMixin:
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
         if q_nope is None:
-            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache, k_pe_raw)
 
         _kvb_q = None
         born_q_backend = None
@@ -1011,39 +1147,49 @@ class DeepseekMLAForwardMixin:
                     topk_indices=topk_indices,
                 )
                 attn_output = fusion_plan.attn_output_buf
-            elif self.is_dcp_mla_decode_phase(forward_batch):
-                # set return_lse=True to correct attn_output
-                attn_output, lse = self.attn_mqa_for_dcp_decode(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
-                )
             else:
-                attn_output = self.attn_mqa(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
-                )
+                sail_backend = _resolve_dsa_backend(forward_batch) if _is_sail else None
+                try:
+                    if self.is_dcp_mla_decode_phase(forward_batch):
+                        # set return_lse=True to correct attn_output
+                        attn_output, lse = self.attn_mqa_for_dcp_decode(
+                            q_nope_out,
+                            k_nope,
+                            k_nope,
+                            forward_batch,
+                            save_kv_cache=save_kv_cache,
+                            q_rope=q_pe,
+                            k_rope=k_pe,
+                            **extra_args,
+                            **(
+                                dict(topk_indices=topk_indices)
+                                if topk_indices is not None
+                                else {}
+                            ),
+                        )
+                    else:
+                        attn_output = self.attn_mqa(
+                            q_nope_out,
+                            k_nope,
+                            k_nope,
+                            forward_batch,
+                            save_kv_cache=save_kv_cache,
+                            q_rope=q_pe,
+                            k_rope=k_pe,
+                            **extra_args,
+                            **(
+                                dict(topk_indices=topk_indices)
+                                if topk_indices is not None
+                                else {}
+                            ),
+                        )
+                finally:
+                    if sail_backend is not None and hasattr(
+                        sail_backend, "sail_q8_clear_born_q_stash"
+                    ):
+                        sail_backend.sail_q8_clear_born_q_stash()
+                    if getattr(forward_batch, "_q8kv8_alt_q_fp8", None) is not None:
+                        forward_batch._q8kv8_alt_q_fp8 = None
         else:
             if _is_sail:
                 q = concat_mla_absorb_q_general(q_nope_out, q_pe)

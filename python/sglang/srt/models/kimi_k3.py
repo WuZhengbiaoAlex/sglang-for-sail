@@ -33,6 +33,14 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
+from sglang.srt.layers.attention.kimi_dsa_packed import (
+    can_use_kimi_dsa_prequant_input,
+    clear_kimi_dsa_packed_stash,
+    is_in_kimi_piecewise_or_breakable_cuda_graph,
+    is_kimi_dsa_packed_proj_enabled,
+    pack_kimi_dsa_input_weights,
+    run_kimi_dsa_packed_input_proj,
+)
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -3733,6 +3741,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     # Kimi-K3.1 DSA layers (K3 has no indexer)
     dsa_decode_absorb_under_indexer = True
     dcp_v_preproject = True
+    _supports_kimi_dsa_packed = True
 
     def __init__(
         self,
@@ -3945,6 +3954,33 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return AttnForwardMethod.MLA
         return method
 
+    def prepare_qkv_latent(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ):
+        if is_sail() and (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            packed_qkv = run_kimi_dsa_packed_input_proj(self, hidden_states)
+            if packed_qkv is not None:
+                return packed_qkv
+        return super().prepare_qkv_latent(hidden_states, forward_batch)
+
+    def _can_skip_output_gate_for_packed(
+        self, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        return (
+            is_sail()
+            and is_kimi_dsa_packed_proj_enabled()
+            and getattr(self, "_kimi_dsa_packed_has_gate", False)
+            and (
+                forward_batch is None
+                or forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not is_in_kimi_piecewise_or_breakable_cuda_graph()
+        )
+
     def _fork_output_gate(
         self,
         hidden_states: torch.Tensor,
@@ -3952,6 +3988,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        if self._can_skip_output_gate_for_packed(forward_batch):
+            return
         rows = hidden_states.shape[0]
         if (
             self._gate_alt_stream is not None
@@ -3976,6 +4014,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
+        packed_gate = self.__dict__.pop("_kimi_packed_gate", None)
+        if (
+            packed_gate is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and packed_gate[1] == hidden_states.data_ptr()
+            and packed_gate[2] == hidden_states.shape[0]
+        ):
+            if alt is not None:
+                torch.cuda.current_stream().wait_stream(alt)
+            return packed_gate[0]
         pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
         if pre is not None and "gate" in pre:
             return mono_output_gate_hip(pre, alt)
@@ -3992,16 +4040,23 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        prequantized_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
         **kwargs,
     ):
+        if is_sail() and prequantized_input is not None:
+            self._kimi_prequant_input = prequantized_input
+            if hidden_states is None:
+                hidden_states = prequantized_input[0]
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             rows = hidden_states.shape[0]
             if (
-                self._gate_overlap_verify_160_late
+                not self._can_skip_output_gate_for_packed(forward_batch)
+                and self._gate_overlap_verify_160_late
                 and 24 <= rows <= 1536
                 and (rows % 8) == 0
                 and forward_batch.forward_mode.is_target_verify()
@@ -4039,6 +4094,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 if self._gate_pending_stream is not None:
                     torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
                     self._gate_pending_stream = None
+            if is_sail():
+                clear_kimi_dsa_packed_stash(self, forward_batch=forward_batch)
 
     def forward_pre_o_proj(
         self,
@@ -4424,7 +4481,12 @@ class KimiK3DecoderLayer(nn.Module):
 
         qkv_latent_func = getattr(self.self_attn, "prepare_qkv_latent", None)
         if qkv_latent_func is not None:
-            attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
+            attn_hidden = (
+                prequantized_input[0]
+                if hidden_states is None and prequantized_input is not None
+                else hidden_states
+            )
+            attn_inputs = AttentionInputs(attn_hidden, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
         if prequantized_input is not None or cp_rank_major_info is not None:
@@ -4454,11 +4516,31 @@ class KimiK3DecoderLayer(nn.Module):
     def _select_sail_attn_prepare_format(
         self, forward_batch: ForwardBatch
     ) -> Tuple[str, Optional[Tuple[int, int, int]]]:
-        """Select optional SAIL quant-before-AG format for KDA ``attn_boundary.prepare``."""
-        if (
-            not (is_sail() and isinstance(self.self_attn, KimiK3DeltaAttention))
-            or get_forward().sp_active
-        ):
+        """Select optional SAIL quant-before-AG format for KDA/DSA ``attn_boundary.prepare``."""
+        if not is_sail() or get_forward().sp_active:
+            return "", None
+        if isinstance(self.self_attn, KimiK3MLAAttention):
+            from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+            original_mode = getattr(forward_batch, "_original_forward_mode", None)
+            if (
+                not is_cp_active(forward_batch)
+                and envs.SGLANG_SAIL_DECODE_QUANT_BEFORE_AG.get()
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and not forward_batch.forward_mode.is_idle()
+                and not (original_mode is not None and original_mode.is_idle())
+                and not get_attn_tp_context().input_scattered
+                and self.self_attn.dispatch_attn_forward_method(forward_batch)
+                == AttnForwardMethod.MLA
+                and boundary_uses_attn_tp_gather(self.attn_boundary, forward_batch)
+                and can_use_kimi_dsa_prequant_input(self.self_attn)
+            ):
+                return "sail_decode_sp_fp8", None
+            return "", None
+        if not isinstance(self.self_attn, KimiK3DeltaAttention):
             return "", None
         attn = self.self_attn
 
@@ -5099,6 +5181,18 @@ class KimiK3LinearForCausalLM(nn.Module):
                     layer.self_attn._register_ppu_w8a8_qkvgbfa_hook()
             self._in_memory_weight_update_error = SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
             self._weight_export_error = SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR
+        elif (
+            get_platform().is_sail
+            and envs.SGLANG_SAIL_KIMI_DSA_PACKED_PROJ.get()
+            and envs.SGLANG_SAIL_KIMI_DSA_PACKED_FP8.get()
+        ):
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+                SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR,
+            )
+
+            self._in_memory_weight_update_error = SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
+            self._weight_export_error = SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR
         self._pending_mega_moe_load_barrier = (
             get_platform().is_sail
             and config.dsa_config is None
@@ -5696,6 +5790,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 isinstance(layer.self_attn, KimiK3MLAAttention)
                 and layer.self_attn.indexer is not None
             ):
+                if is_sail():
+                    pack_kimi_dsa_input_weights(layer.self_attn)
                 layer.self_attn.indexer.prepare_merged_k_gate()
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024

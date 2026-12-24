@@ -1136,6 +1136,14 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        from sglang.srt.utils import is_sail
+
+        if is_sail():
+            from sglang.srt.layers.attention.kimi_dsa_packed import (
+                finalize_kimi_dsa_weights_after_postprocess,
+            )
+
+            finalize_kimi_dsa_weights_after_postprocess(model)
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

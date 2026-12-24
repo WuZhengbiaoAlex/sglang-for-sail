@@ -2871,6 +2871,15 @@ class Envs:
     # Opt-in: shard SAIL DSA TARGET_VERIFY indexer requests across attention-TP ranks,
     # gather logical TopK indices, and map through each rank's compact page table.
     SGLANG_SAIL_DSA_VERIFY_TP_SHARD = EnvBool(False)
+    # Opt-in: pack Kimi-K3.1 DSA input projections (fused_qkv_a_proj_with_mqa,
+    # optional g_proj, indexer.wk, indexer.weights_proj) into one shared GEMM.
+    SGLANG_SAIL_KIMI_DSA_PACKED_PROJ = EnvBool(False)
+    # Use channel-wise FP8 W8A8 for packed Kimi-K3.1 DSA input projections when
+    # SGLANG_SAIL_KIMI_DSA_PACKED_PROJ is enabled on SAIL SM >= 89 with JIT DeepGEMM.
+    SGLANG_SAIL_KIMI_DSA_PACKED_FP8 = EnvBool(False)
+    # Opt-in: use fused 1-kernel Born-FP8 Q (absorbed_bmm_concat_cast_q_fp8) on
+    # SAIL alt_stream Q-prep instead of the 2-kernel bmm + concat_mla_absorb_q_fp8 path.
+    SGLANG_SAIL_KIMI_DSA_BORN_Q_1K = EnvBool(False)
     # Kimi-K3.1 / M890P opt-in optimization switches (all default False so stock
     # release/v1.0.0 behavior is unchanged unless explicitly enabled).
     # Dense W8A8 & fused KDA [f_a|b] / DFlash MLP quantization extensions:
