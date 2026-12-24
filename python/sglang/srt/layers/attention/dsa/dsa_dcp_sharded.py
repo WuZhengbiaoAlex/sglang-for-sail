@@ -50,6 +50,7 @@ from sglang.kernels.ops.attention.dsa.dcp_fused_topk import (
 from sglang.kernels.ops.attention.dsa.dcp_topk_merge import (
     dcp_topk_merge,
     dcp_topk_merge_buffer_numel,
+    dcp_topk_merge_max_blocks_per_sm,
 )
 from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates_v2,
@@ -207,7 +208,7 @@ class DcpTopKMerge:
         self.peer_ptrs = torch.tensor(
             handle.buffer_ptrs, dtype=torch.int64, device=device
         )
-        self.counters = torch.zeros(max_rows, dtype=torch.int64, device=device)
+        self.counters = torch.zeros(2 * max_rows, dtype=torch.int64, device=device)
         # 1 where a row's candidates could not certify the result (for tests)
         self.fallback = torch.zeros(max_rows, dtype=torch.int32, device=device)
         self.union_scratch = torch.empty(
@@ -254,9 +255,19 @@ class DcpTopKMerge:
         # to the resident CTA budget so every rank's CTAs are co-resident and
         # cannot deadlock when bs * num_draft_tokens exceeds occupancy.
         max_blocks_per_sm = 3 if world == 8 else 1
-        resident_cta_cap = (
-            torch.cuda.get_device_properties(group.device).multi_processor_count
-            * max_blocks_per_sm
+        if world == 8:
+            try:
+                occ = dcp_topk_merge_max_blocks_per_sm(
+                    world, topk, _DCP_MERGE_CAND_K, False, True
+                )
+                if occ >= 1:
+                    max_blocks_per_sm = min(6, occ)
+            except Exception:
+                pass
+        sm_count = torch.cuda.get_device_properties(group.device).multi_processor_count
+        resident_cta_cap = sm_count * max_blocks_per_sm
+        print_info_once(
+            f"DSA DCP top-k merge: sm_count={sm_count} max_blocks_per_sm={max_blocks_per_sm} resident_cta_cap={resident_cta_cap} cand_k={_DCP_MERGE_CAND_K}"
         )
         max_rows = min(max_rows, resident_cta_cap)
         buffer = symm_mem.empty(
@@ -292,6 +303,10 @@ class DcpTopKMerge:
         page_table: torch.Tensor,
         out_slots: torch.Tensor,
         span: int,
+        *,
+        page_size: int = 0,
+        out_len: Optional[torch.Tensor] = None,
+        bf16_scores: bool = False,
     ) -> None:
         dcp_topk_merge(
             candidates,
@@ -307,6 +322,9 @@ class DcpTopKMerge:
             dcp_rank=self.dcp_rank,
             span=span,
             cand_k=_DCP_MERGE_CAND_K,
+            page_size=page_size,
+            out_len=out_len,
+            bf16_scores=bf16_scores,
         )
 
 
@@ -436,8 +454,23 @@ def _local_candidates(
     if logits.shape[1] == 0:
         out[..., 1] = -1
         return out
-    # v2 ragged top-k with the candidate epilogue: local positions ascend
-    # with global ones, so its tie order matches the merge's
+    if (
+        get_platform().is_sail
+        and logits.dtype == torch.bfloat16
+        and topk == 2048
+        and logits.shape[1] <= 32768
+        and logits.stride(0) % 8 == 0
+        and logits.stride(1) == 1
+    ):
+        from sglang.kernels.ops.attention.dsv4.topk import _jit_ppu_split_topk_bf16_module
+        _jit_ppu_split_topk_bf16_module().dcp_candidates(
+            logits,
+            local_lens.to(torch.int32),
+            out,
+            parallel.attn_dcp_size,
+            parallel.attn_dcp_rank,
+        )
+        return out
     topk_transform_candidates_v2(
         logits,
         local_lens,
@@ -478,9 +511,25 @@ def dcp_global_topk(
     out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out
-    if _TOPK_MERGE is not None and _TOPK_MERGE.usable(rows):
+    if _TOPK_MERGE is not None and _TOPK_MERGE.max_rows > 0:
         candidates = _local_candidates(logits, local_lens, topk)
-        _TOPK_MERGE(candidates, global_lens, page_table, out, span)
+        if pre_merge_hook is not None:
+            pre_merge_hook()
+        bf16_s = logits.dtype == torch.bfloat16
+        cap = _TOPK_MERGE.max_rows
+        if rows <= cap:
+            _TOPK_MERGE(candidates, global_lens, page_table, out, span, bf16_scores=bf16_s)
+        else:
+            for start in range(0, rows, cap):
+                end = min(start + cap, rows)
+                _TOPK_MERGE(
+                    candidates[start:end],
+                    global_lens[start:end],
+                    page_table[start:end],
+                    out[start:end],
+                    span,
+                    bf16_scores=bf16_s,
+                )
         return out
     workspace = _CANDIDATE_ALL_GATHER
     compact_prefix = (
@@ -540,6 +589,7 @@ def dcp_local_topk(
     page_size: int,
     plan: torch.Tensor,
     out_len: torch.Tensor,
+    pre_merge_hook=None,
 ) -> torch.Tensor:
     """Decode: what DCP decode attention reads, this rank's keys of the global
     top-k as local KV slots compacted to the front (-1 after); their counts go
@@ -549,6 +599,35 @@ def dcp_local_topk(
     if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
+    if _TOPK_MERGE is not None and _TOPK_MERGE.max_rows > 0 and rows > 0:
+        parallel = get_parallel()
+        span = page_size * parallel.attn_dcp_size
+        global_lens_i32 = global_lens.to(torch.int32)
+        out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+        candidates = _local_candidates(logits, local_lens, topk)
+        if pre_merge_hook is not None:
+            pre_merge_hook()
+        bf16_s = logits.dtype == torch.bfloat16
+        cap = _TOPK_MERGE.max_rows
+        if rows <= cap:
+            _TOPK_MERGE(
+                candidates, global_lens_i32, page_table, out, span,
+                page_size=page_size, out_len=out_len, bf16_scores=bf16_s,
+            )
+        else:
+            for start in range(0, rows, cap):
+                end = min(start + cap, rows)
+                _TOPK_MERGE(
+                    candidates[start:end],
+                    global_lens_i32[start:end],
+                    page_table[start:end],
+                    out[start:end],
+                    span,
+                    page_size=page_size,
+                    out_len=out_len[start:end],
+                    bf16_scores=bf16_s,
+                )
+        return out
     slots = dcp_global_topk(
         logits, local_lens, global_lens, page_table, topk, page_size, plan
     )

@@ -485,7 +485,9 @@ def forward_sail_flashmla_sparse_q8_decode(
 ):
     """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
     rows = q_all.shape[0]
-    if (
+    if q_all.dtype == torch.float8_e4m3fn and q_all.is_contiguous():
+        q_fp8 = q_all
+    elif (
         q_graph_buf is not None
         and rows <= q_graph_buf.shape[0]
         and q_all.shape[1:] == q_graph_buf.shape[1:]

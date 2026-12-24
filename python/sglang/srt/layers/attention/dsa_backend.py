@@ -3348,7 +3348,15 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
+            _alt_q_used = False
+            if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+                _alt_q = getattr(forward_batch, "_q8kv8_alt_q_fp8", None)
+                if _alt_q is not None:
+                    forward_batch._q8kv8_alt_q_fp8 = None
+                    if _alt_q[0] == q_nope.shape[0] and _alt_q[1] == layer.layer_id:
+                        q_all = _alt_q[2]
+                        _alt_q_used = True
+            if not _alt_q_used and q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
                 return self._forward_sail_flashmla_sparse_q8_decode(
@@ -3733,6 +3741,11 @@ class DeepseekSparseAttnBackend(
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
+            _alt_q = getattr(forward_batch, "_q8kv8_alt_q_fp8", None)
+            if _alt_q is not None:
+                forward_batch._q8kv8_alt_q_fp8 = None
+                if _alt_q[0] == q_nope.shape[0] and _alt_q[1] == layer.layer_id:
+                    q_all = _alt_q[2]
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_sail_flashmla_sparse_q8_decode(

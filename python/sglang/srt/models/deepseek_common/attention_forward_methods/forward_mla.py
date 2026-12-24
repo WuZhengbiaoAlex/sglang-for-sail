@@ -546,19 +546,16 @@ class DeepseekMLAForwardMixin:
                 self.alt_stream.wait_stream(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
-                if self.should_run_indexer(prev_topk_indices):
-                    topk_indices = self.run_mla_indexer(
-                        hidden_states, q_lora, positions, forward_batch
-                    )
-                else:
-                    # skip_topk reuses prev layer's indices; mirror into this
-                    # layer's slot so the captured buffer matches what's used.
-                    topk_indices = maybe_capture_indexer_topk(
-                        self.layer_id, prev_topk_indices
-                    )
-                if self.dsa_decode_absorb_under_indexer:
-                    # Captured after the indexer: replay follows the first-captured
-                    # parent's stream; alt first would run the layer's rest on a new one.
+                _dcp_before_mqa_ev = None
+                _alt_qprep_done = False
+
+                def _run_alt_qprep_and_join():
+                    nonlocal k_nope, q, q_nope, q_pe, k_pe, q_nope_out_alt, _alt_qprep_done
+                    if _alt_qprep_done:
+                        return
+                    _alt_qprep_done = True
+                    if _dcp_before_mqa_ev is not None:
+                        self.alt_stream.wait_event(_dcp_before_mqa_ev)
                     with torch.cuda.stream(self.alt_stream):
                         k_nope = k_nope.unsqueeze(1)
                         q = (
@@ -577,9 +574,6 @@ class DeepseekMLAForwardMixin:
                                 else None
                             )
                             if flashmla_kv_q is not None:
-                                # Also hide [nope | rope] concat + head padding on alt_stream
-                                # when q_pe needs no downstream RoPE and an in-place pad buffer
-                                # is active; otherwise fall back to the main-stream concat path.
                                 q_nope_out_alt = torch.bmm(
                                     q_nope.transpose(0, 1), w_kc
                                 ).transpose(0, 1)
@@ -592,11 +586,24 @@ class DeepseekMLAForwardMixin:
                             elif uses_raw_fp8_dsa_kv_layout(
                                 get_exec().kernel.dsa_decode_backend
                             ):
-                                # The raw-FP8 DSA route concats and casts q itself;
-                                # a bf16 [nope | rope] buffer adds a q_pe copy.
                                 q_nope_out_alt = torch.bmm(
                                     q_nope.transpose(0, 1), w_kc
                                 ).transpose(0, 1)
+                            elif (
+                                _is_sail
+                                and q_replicate_active
+                                and self.rotary_emb is None
+                                and get_exec().kernel.dsa_decode_backend == "flashmla_sparse_q8"
+                            ):
+                                from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q_fp8
+                                q_nope_out_alt = torch.bmm(
+                                    q_nope.transpose(0, 1), w_kc
+                                ).transpose(0, 1)
+                                forward_batch._q8kv8_alt_q_fp8 = (
+                                    q_nope_out_alt.shape[0],
+                                    self.layer_id,
+                                    concat_mla_absorb_q_fp8(q_nope_out_alt, q_pe),
+                                )
                             else:
                                 q_all = q_nope.new_empty(
                                     q_nope.shape[:2]
@@ -618,11 +625,28 @@ class DeepseekMLAForwardMixin:
                                     k_pe,
                                 )
                                 self._kv_cache_saved_early = True
+                    current_stream.wait_stream(self.alt_stream)
+
+                if self.should_run_indexer(prev_topk_indices):
+                    if _is_sail and q_replicate_active and self.dsa_decode_absorb_under_indexer:
+                        _dcp_before_mqa_ev = torch.cuda.Event()
+                        forward_batch._dcp_before_mqa_event = _dcp_before_mqa_ev
+                        forward_batch._dcp_pre_merge_hook = _run_alt_qprep_and_join
+                    topk_indices = self.run_mla_indexer(
+                        hidden_states, q_lora, positions, forward_batch
+                    )
+                    forward_batch._dcp_before_mqa_event = None
+                    forward_batch._dcp_pre_merge_hook = None
                 else:
-                    # Issued after the indexer so the join stays on the main lane at graph replay.
+                    topk_indices = maybe_capture_indexer_topk(
+                        self.layer_id, prev_topk_indices
+                    )
+                if self.dsa_decode_absorb_under_indexer:
+                    _run_alt_qprep_and_join()
+                else:
                     with torch.cuda.stream(self.alt_stream):
                         q = self.q_b_proj_forward(q)
-                current_stream.wait_stream(self.alt_stream)
+                    current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:

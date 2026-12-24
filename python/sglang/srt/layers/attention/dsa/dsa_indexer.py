@@ -851,20 +851,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.rocm_nope_prologue is not None:
             self.rocm_nope_prologue.merge_k_gate(self)
             return
-        if not (
-            _is_cuda
-            and self.bf16_head_gate
+        sail_fp4_nope = (
+            is_sail()
+            and self.use_fp4
             and self.skip_rope
             and not self.use_dsa_indexer_fusion
             and self.wk.weight.dtype == torch.bfloat16
             and self.weights_proj.weight.dtype == torch.bfloat16
-        ):
-            return
-        from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
+        )
+        if not sail_fp4_nope:
+            if not (
+                _is_cuda
+                and self.bf16_head_gate
+                and self.skip_rope
+                and not self.use_dsa_indexer_fusion
+                and self.wk.weight.dtype == torch.bfloat16
+                and self.weights_proj.weight.dtype == torch.bfloat16
+            ):
+                return
+            from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
 
-        n, k = self.head_dim + self.n_heads, self.wk.weight.shape[1]
-        if not can_use_tiny_gemm(n, k):
-            return
+            n, k = self.head_dim + self.n_heads, self.wk.weight.shape[1]
+            if not can_use_tiny_gemm(n, k):
+                return
         merged = torch.cat([self.wk.weight.data, self.weights_proj.weight.data])
         self.wk.weight.data = merged[: self.head_dim]
         self.weights_proj.weight.data = merged[self.head_dim :]
@@ -956,8 +965,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     @torch.compile(dynamic=True)
     def _scale_head_gates_no_q_scale(self, weights_raw: torch.Tensor):
-        weights = weights_raw * self.n_heads**-0.5
-        return (weights.unsqueeze(-1) * self.softmax_scale).to(torch.float32)
+        scale = self.n_heads**-0.5 * self.softmax_scale
+        if is_sail() and weights_raw.dtype == torch.bfloat16:
+            return (weights_raw * scale).unsqueeze(-1)
+        return (weights_raw * scale).to(torch.float32).unsqueeze(-1)
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
@@ -1506,6 +1517,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with torch.cuda.stream(self.alt_stream):
                 if self.use_dsa_indexer_fusion:
                     key, weights_raw = self._fused_k_weights(x)
+                elif self._wk_gate_weight is not None and is_sail() and self.use_fp4:
+                    kw = torch.mm(x, self._wk_gate_weight.t())
+                    key = kw[:, : self.head_dim].contiguous()
+                    weights_raw = kw[:, self.head_dim :]
                 else:
                     key, _ = self.wk(x)
                 key = self.k_norm(key)
@@ -1525,6 +1540,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             if self.use_dsa_indexer_fusion:
                 key, weights_raw = self._fused_k_weights(x)
+            elif self._wk_gate_weight is not None and is_sail() and self.use_fp4:
+                kw = torch.mm(x, self._wk_gate_weight.t())
+                key = kw[:, : self.head_dim].contiguous()
+                weights_raw = kw[:, self.head_dim :]
             else:
                 key, _ = self.wk(x)
             key = self.k_norm(key)
@@ -2503,6 +2522,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     ),
                     q_sf[:q_offset].view(B, next_n, q_sf.shape[1], q_sf.shape[2]),
                 )
+                _ev_pre = getattr(forward_batch, "_dcp_before_mqa_event", None)
+                if _ev_pre is not None:
+                    _ev_pre.record(torch.cuda.current_stream())
                 logits = self._get_paged_mqa_logits_dispatch(
                     q_for_call,
                     kv_cache_fp8,
@@ -2538,6 +2560,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_packed[:q_offset].unsqueeze(1),
                     q_sf[:q_offset].unsqueeze(1),
                 )
+                _ev_pre = getattr(forward_batch, "_dcp_before_mqa_event", None)
+                if _ev_pre is not None:
+                    _ev_pre.record(torch.cuda.current_stream())
                 logits = self._get_paged_mqa_logits_dispatch(
                     q_for_call,
                     kv_cache_fp8,
@@ -2579,6 +2604,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 page_size,
                 metadata.attn_metadata.topk_v2_plan,
                 metadata.attn_metadata.dcp_topk_length,
+                pre_merge_hook=getattr(forward_batch, "_dcp_pre_merge_hook", None),
             )
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
@@ -4054,10 +4080,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         q_scale,
                     )
             elif self.use_fp4:
-                # FP4 path: per-block Q scales travel with Q values, so the
-                # head-gate weights skip the q_scale factor entirely.
-                if self.use_dsa_indexer_fusion:
-                    weights = self._scale_head_gates_no_q_scale(weights_raw)
+                if self.use_dsa_indexer_fusion or weights_raw is not None:
+                    w_in = weights_raw[rows] if (projection_shard is not None and weights_raw.shape[0] != x_for_gate.shape[0]) else weights_raw
+                    weights = self._scale_head_gates_no_q_scale(w_in)
                 else:
                     weights = self._get_logits_head_gate_no_q_scale(x_for_gate)
             elif self.use_dsa_indexer_fusion:

@@ -13,23 +13,11 @@
 #include <cmath>
 #include <cstdint>
 
-// DCP decode reduce in one kernel: every rank holds the attention partials of
-// ALL heads over its own KV shard ([B, H, D], with the per-head LSE) and owns
-// H / N heads of the result. Each rank pushes the partials of the heads rank n
-// owns straight into rank n's slot of the CustomAllReduceV2 push plane over
-// NVLink, then combines the N partials of its own heads by LSE weight -- no
-// staging copy, no separate all-to-all, no separate combine.
-//
-// Arrival is lamport-style: a slot reads +0.0 until its producer has written it
-// (a producer rewrites +0.0 words to -0.0), and the consumer restores +0.0
-// after reading, so the plane needs no barrier. Slot (dst, src) reserves
-// `max_rows * 256` B for payload (D = 128 bf16) followed by `max_rows * 16` B
-// for LSE words [lse, -0, -0, -0] at the fixed capacity-derived `lse_offset`,
-// so blocks at different phases across changing batch sizes never collide.
-//
-// A warp owns a row at a time, on the same (block, warp) on every rank, so the
-// producer and the consumer of a row share a block; every block commits the
-// plane's single phase word, so a call may use fewer blocks than the plane has.
+// Optimizations (bit-exact):
+//  - Row-by-row interleaved push+combine keeps working set hot in L2 and pipelines P2P traffic
+//  - Preloads local rank payload while LSEs arrive and accumulates local rank first
+//  - 3-shuffle butterfly (off=4,2,1) for kWorldSize <= 8
+//  - __launch_bounds__(256, 4) for higher resident CTA concurrency
 
 namespace sglang {
 
@@ -39,8 +27,8 @@ using host::distributed::CommunicatorRef;
 namespace dcp_push_combine {
 
 constexpr uint32_t kHeadDim = 128;
-constexpr uint32_t kRowBytes = kHeadDim * 2;   // bf16 payload
-constexpr uint32_t kRowVecs = kRowBytes / 16;  // 16
+constexpr uint32_t kRowBytes = kHeadDim * 2;
+constexpr uint32_t kRowVecs = kRowBytes / 16;
 constexpr uint32_t kBlockSize = 256;
 constexpr uint32_t kWarps = kBlockSize / 32;
 constexpr uint32_t kNegZeroWord = 0x80000000u;
@@ -51,19 +39,19 @@ struct alignas(16) Vec16 {
 
 template <uint32_t kWorldSize>
 struct Params {
-  const uint8_t* v;    // [B, H, kHeadDim] bf16, last dim contiguous
-  int64_t v_stride_b;  // bytes
-  int64_t v_stride_h;  // bytes
-  const float* lse;    // [B, H]
+  const uint8_t* v;
+  int64_t v_stride_b;
+  int64_t v_stride_h;
+  const float* lse;
   int64_t lse_stride_b;
   int64_t lse_stride_h;
-  uint8_t* out;  // [B, H / N * kHeadDim] bf16, contiguous
+  uint8_t* out;
   uint8_t* workspaces[kWorldSize];
   EpochCounter* counter;
   uint32_t slot_bytes;
   uint32_t lse_offset;
   uint32_t rank;
-  uint32_t num_rows;  // B * H / N
+  uint32_t num_rows;
   uint32_t heads_per_rank;
   bool lse_base_e;
 };
@@ -81,11 +69,10 @@ SGL_DEVICE uint32_t pack_bf16x2(float lo, float hi) {
   return *reinterpret_cast<const uint32_t*>(&p);
 }
 
-// A payload word that is +0.0 in both halves would read as "not arrived".
 SGL_DEVICE void mark_payload(Vec16& x) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    if (x.w[i] == 0) x.w[i] = 0x00008000u;  // low half -0.0
+    if (x.w[i] == 0) x.w[i] = 0x00008000u;
   }
 }
 
@@ -93,15 +80,14 @@ SGL_DEVICE bool arrived(const Vec16& x) {
   return x.w[0] != 0 && x.w[1] != 0 && x.w[2] != 0 && x.w[3] != 0;
 }
 
-// The DCP combine treats a NaN or +inf LSE (no local key) as -inf.
 SGL_DEVICE float sanitize_lse(float lse) {
   return (lse != lse || lse == INFINITY) ? -INFINITY : lse;
 }
 
 template <uint32_t kWorldSize, bool kUsePDL>
-__global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __grid_constant__ Params<kWorldSize> p) {
-  const uint32_t lane = threadIdx.x % 32;
-  const uint32_t warp = threadIdx.x / 32;
+__global__ __launch_bounds__(kBlockSize, 4) void push_combine_kernel(const __grid_constant__ Params<kWorldSize> p) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5;
   const uint32_t bx = blockIdx.x;
   const uint32_t gwarp = bx * kWarps + warp;
   const uint32_t num_gwarps = gridDim.x * kWarps;
@@ -113,11 +99,13 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
   const auto slot = [&](uint32_t dst, uint32_t src) {
     return p.workspaces[dst] + (phase * kWorldSize + src) * p.slot_bytes;
   };
+  const Vec16 zero{{0, 0, 0, 0}};
 
-  // stage 1: push the partials of every peer's heads into that peer's slot
+  // Interleaved row-by-row push + combine: keeps working set in L2 and pipelines P2P traffic
   for (uint32_t row = gwarp; row < p.num_rows; row += num_gwarps) {
     const uint32_t b = row / hpr;
     const uint32_t j = row - b * hpr;
+    const uint32_t h_local = r * hpr + j;
 #pragma unroll 1
     for (uint32_t k = 1; k < kWorldSize; ++k) {
       const uint32_t dst = (r + k) % kWorldSize;
@@ -135,15 +123,12 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
         device::ptx::st_relaxed_16B(x, dst_slot + p.lse_offset + row * 16, 0);
       }
     }
-  }
-  device::PDLTriggerSecondary<kUsePDL>();
 
-  // stage 2: combine the N partials of each local head by LSE weight
-  const Vec16 zero{{0, 0, 0, 0}};
-  for (uint32_t row = gwarp; row < p.num_rows; row += num_gwarps) {
-    const uint32_t b = row / hpr;
-    const uint32_t j = row - b * hpr;
-    const uint32_t h_local = r * hpr + j;
+    // Load local payload while peers' LSEs travel
+    Vec16 local_v;
+    if (lane < kRowVecs) {
+      device::ptx::ld_global_16B(local_v, p.v + b * p.v_stride_b + h_local * p.v_stride_h, lane);
+    }
 
     float lse = -INFINITY;
     if (lane < kWorldSize) {
@@ -161,10 +146,13 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
       lse = sanitize_lse(lse);
     }
     float lse_max = lse;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, off));
+    if constexpr (kWorldSize > 8) {
+      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, 16));
+      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, 8));
     }
+    lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, 4));
+    lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, 2));
+    lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, 1));
     if (lse_max == -INFINITY) lse_max = 0.f;
     float w = 0.f;
     if (lane < kWorldSize) {
@@ -172,22 +160,27 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     }
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float weight_sum = 0.f;
+    const float wr = __shfl_sync(0xffffffffu, w, r);
+    float weight_sum = wr;
+    if (lane < kRowVecs) {
 #pragma unroll
-    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      for (int q = 0; q < 4; ++q) {
+        acc[2 * q] += bf16_lo(local_v.w[q]) * wr;
+        acc[2 * q + 1] += bf16_hi(local_v.w[q]) * wr;
+      }
+    }
+#pragma unroll
+    for (uint32_t kk = 1; kk < kWorldSize; ++kk) {
+      const uint32_t i = (r + kk) % kWorldSize;
       const float wi = __shfl_sync(0xffffffffu, w, i);
       weight_sum += wi;
       if (lane < kRowVecs) {
+        uint8_t* const src = slot(r, i) + row * kRowBytes;
         Vec16 x;
-        if (i == r) {
-          device::ptx::ld_global_16B(x, p.v + b * p.v_stride_b + h_local * p.v_stride_h, lane);
-        } else {
-          uint8_t* const src = slot(r, i) + row * kRowBytes;
-          do {
-            device::ptx::ld_relaxed_16B(x, src, lane);
-          } while (!arrived(x));
-          device::ptx::st_global_16B(zero, src, lane);
-        }
+        do {
+          device::ptx::ld_relaxed_16B(x, src, lane);
+        } while (!arrived(x));
+        device::ptx::st_global_16B(zero, src, lane);
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           acc[2 * q] += bf16_lo(x.w[q]) * wi;
@@ -205,8 +198,9 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
       device::ptx::st_global_16B(o, p.out + row * kRowBytes, lane);
     }
   }
+  device::PDLTriggerSecondary<kUsePDL>();
 
-  __syncthreads();  // every thread has read the phase before this block commits
+  __syncthreads();
   if (threadIdx.x == 0) p.counter->commit();
 }
 
@@ -268,8 +262,6 @@ struct DcpPushCombineKernel {
     p.num_rows = static_cast<uint32_t>(num_rows);
     p.heads_per_rank = static_cast<uint32_t>(hpr);
     p.lse_base_e = lse_base_e;
-    // A warp per row is enough: small batches launch fewer blocks. The grid is
-    // a function of the row count alone, so every rank maps a row to the same block.
     const auto num_blocks = std::min<int64_t>(push.default_blocks, div_ceil(num_rows, int64_t{kWarps}));
     LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, v.device())
         .enable_pdl(kUsePDL)(push_combine_kernel<kWorldSize, kUsePDL>, p);

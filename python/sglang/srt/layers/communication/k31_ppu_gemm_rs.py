@@ -270,7 +270,6 @@ def initialize_model(model) -> None:
         or config.hidden_size != 7168
         or model.pp_group.world_size != 1
         or parallel.attn_cp_size != 1
-        or parallel.attn_dcp_size != 1
         or group.world_size != 8
     ):
         logger.info(

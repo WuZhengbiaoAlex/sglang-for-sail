@@ -1265,14 +1265,32 @@ class ModelRunner:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported w_kc")
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
+                from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                    OnlineChannelwiseFp8LinearMethod,
+                    sail_is_kimi_w8a8_enabled,
+                )
+                from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
-                # The local q_b_proj rows are this rank's slice of the replica;
-                # alias them so the replica does not double the q_b_proj
-                # footprint.
-                rows = local.shape[0]
-                r = dcp_group.rank_in_group
-                qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
+                full_bf16 = dcp_group.all_gather(local.contiguous(), dim=0)
+                if (
+                    sail_is_kimi_w8a8_enabled(self.model_config.hf_config)
+                    and full_bf16.dtype == torch.bfloat16
+                    and full_bf16.shape[0] >= 64
+                    and full_bf16.shape[1] % 16 == 0
+                ):
+                    fp8_w, ch_scale = sglang_per_token_quant_fp8(full_bf16.contiguous())
+                    replica = torch.nn.Module()
+                    replica.weight = torch.nn.Parameter(fp8_w, requires_grad=False)
+                    replica.register_buffer("channel_scale", ch_scale)
+                    replica.quant_method = OnlineChannelwiseFp8LinearMethod()
+                    m.q_b_proj_qrep = replica
+                    m.q_b_proj_qrep_weight = None
+                    del full_bf16
+                else:
+                    m.q_b_proj_qrep_weight = full_bf16
+                    rows = local.shape[0]
+                    r = dcp_group.rank_in_group
+                    qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
             else:

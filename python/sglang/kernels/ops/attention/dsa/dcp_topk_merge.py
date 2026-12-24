@@ -15,15 +15,25 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_dcp_topk_merge_module(
-    num_ranks: int, topk: int, cand_k: int, use_multicast: bool
+    num_ranks: int, topk: int, cand_k: int, use_multicast: bool, bf16_scores: bool = False
 ) -> Module:
-    args = make_cpp_args(num_ranks, topk, cand_k, use_multicast)
+    args = make_cpp_args(num_ranks, topk, cand_k, use_multicast, bf16_scores)
     return load_jit(
         "dcp_topk_merge",
         *args,
         cuda_files=["dsa/dcp_topk_merge.cuh"],
-        cuda_wrappers=[("dcp_topk_merge", f"DcpTopKMergeKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("dcp_topk_merge", f"DcpTopKMergeKernel<{args}>::run"),
+            ("max_blocks_per_sm", f"DcpTopKMergeKernel<{args}>::max_blocks_per_sm"),
+        ],
     )
+
+
+def dcp_topk_merge_max_blocks_per_sm(
+    num_ranks: int, topk: int, cand_k: int, use_multicast: bool, bf16_scores: bool = True
+) -> int:
+    module = _jit_dcp_topk_merge_module(num_ranks, topk, cand_k, use_multicast, bf16_scores)
+    return int(module.max_blocks_per_sm())
 
 
 def dcp_topk_merge_buffer_numel(
@@ -49,6 +59,9 @@ def dcp_topk_merge(
     dcp_rank: int,
     span: int,
     cand_k: int,
+    page_size: int = 0,
+    out_len: torch.Tensor | None = None,
+    bf16_scores: bool = False,
 ) -> None:
     """Merge one batch of rows; every rank of the group must call it with the
     same rows, in the same order.
@@ -68,7 +81,7 @@ def dcp_topk_merge(
     """
     num_ranks = peer_ptrs.shape[0]
     module = _jit_dcp_topk_merge_module(
-        num_ranks, candidates.shape[1], cand_k, multicast_ptr != 0
+        num_ranks, candidates.shape[1], cand_k, multicast_ptr != 0, bf16_scores
     )
     module.dcp_topk_merge(
         candidates,
@@ -83,4 +96,6 @@ def dcp_topk_merge(
         union_scratch,
         dcp_rank,
         span,
+        page_size,
+        out_len,
     )

@@ -76,3 +76,28 @@ def concat_mla_absorb_q(
     module = _jit_concat_mla_absorb_q_module()
     module.concat_mla_absorb_q(a, b, out)
     return out
+
+
+@cache_once
+def _jit_concat_mla_absorb_q_fp8_module() -> Module:
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "concat_mla_absorb_q_fp8",
+        *args,
+        cuda_files=["elementwise/concat_mla.cuh"],
+        cuda_wrappers=[("concat_mla_absorb_q_fp8", f"ConcatMlaAbsorbQFp8Kernel<{args}>::run")],
+    )
+
+
+def concat_mla_absorb_q_fp8(
+    a: torch.Tensor, b: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty(
+            (*a.shape[:-1], a.shape[-1] + b.shape[-1]),
+            dtype=torch.float8_e4m3fn,
+            device=a.device,
+        )
+    module = _jit_concat_mla_absorb_q_fp8_module()
+    module.concat_mla_absorb_q_fp8(a, b, out)
+    return out

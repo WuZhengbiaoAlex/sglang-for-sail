@@ -43,9 +43,19 @@ def set_mla_kv_buffer_kernel(
         tl.extra.cuda.gdc_wait()
 
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
-    safe_loc = tl.where(is_valid, loc, 0)
-    safe_loc = safe_loc // DCP_WORLD_SIZE
+    if DCP_WORLD_SIZE > 1:
+        is_valid = (loc != reserved_skip_index) & (loc >= 0) & ((loc & (DCP_WORLD_SIZE - 1)) == DCP_RANK)
+        if not USE_GDC:
+            if not is_valid:
+                return
+        safe_loc = tl.where(is_valid, loc, 0)
+        if DCP_WORLD_SIZE == 8:
+            safe_loc = safe_loc >> 3
+        else:
+            safe_loc = safe_loc // DCP_WORLD_SIZE
+    else:
+        is_valid = loc != reserved_skip_index
+        safe_loc = tl.where(is_valid, loc, 0)
     dst_ptr = (
         kv_buffer_ptr
         + paged_row_offset(safe_loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE)
@@ -428,9 +438,19 @@ def set_mla_kv_buffer_fp8_quant_kernel(
         tl.extra.cuda.gdc_wait()
 
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
-    safe_loc = tl.where(is_valid, loc, 0)
-    safe_loc = safe_loc // DCP_WORLD_SIZE
+    if DCP_WORLD_SIZE > 1:
+        is_valid = (loc != reserved_skip_index) & (loc >= 0) & ((loc & (DCP_WORLD_SIZE - 1)) == DCP_RANK)
+        if not USE_GDC:
+            if not is_valid:
+                return
+        safe_loc = tl.where(is_valid, loc, 0)
+        if DCP_WORLD_SIZE == 8:
+            safe_loc = safe_loc >> 3
+        else:
+            safe_loc = safe_loc // DCP_WORLD_SIZE
+    else:
+        is_valid = loc != reserved_skip_index
+        safe_loc = tl.where(is_valid, loc, 0)
     dst_ptr = kv_buffer_fp8_ptr + safe_loc * buffer_stride + offs
 
     if base + BLOCK <= nope_dim:

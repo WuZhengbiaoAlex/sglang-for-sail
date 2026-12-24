@@ -321,4 +321,117 @@ struct ConcatMlaAbsorbQKernel {
   }
 };
 
+
+// ======================= concat_mla_absorb_q_fp8 Kernel =======================
+
+SGL_DEVICE uint32_t cvt_bf16x4_to_fp8x4(uint2 b4) {
+  const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&b4.x);
+  const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&b4.y);
+  const float2 f0 = __bfloat1622float2(p0);
+  const float2 f1 = __bfloat1622float2(p1);
+  const uint8_t e0 = __nv_fp8_e4m3(f0.x).__x;
+  const uint8_t e1 = __nv_fp8_e4m3(f0.y).__x;
+  const uint8_t e2 = __nv_fp8_e4m3(f1.x).__x;
+  const uint8_t e3 = __nv_fp8_e4m3(f1.y).__x;
+  return static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 8) |
+         (static_cast<uint32_t>(e2) << 16) | (static_cast<uint32_t>(e3) << 24);
+}
+
+SGL_DEVICE uint16_t cvt_bf16x2_to_fp8x2(uint32_t b2) {
+  const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&b2);
+  const float2 f0 = __bfloat1622float2(p0);
+  const uint8_t e0 = __nv_fp8_e4m3(f0.x).__x;
+  const uint8_t e1 = __nv_fp8_e4m3(f0.y).__x;
+  return static_cast<uint16_t>(e0) | (static_cast<uint16_t>(e1) << 8);
+}
+
+template <bool kUsePDL>
+__global__ void concat_mla_absorb_q_fp8_kernel(
+    const bf16_t* __restrict__ a,
+    const bf16_t* __restrict__ b,
+    fp8_e4m3_t* __restrict__ out,
+    const int num_items,
+    const int dim_1,
+    const int64_t a_stride_0,
+    const int a_stride_1,
+    const int64_t b_stride_0,
+    const int b_stride_1,
+    const int64_t out_stride_0,
+    const int out_stride_1) {
+  using namespace device;
+  PDLWaitPrimary<kUsePDL>();
+  const int flat_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / kWarpThreads;
+  if (flat_warp_id >= num_items) return;
+  const int lane = threadIdx.x & 31;
+  const int idx_0 = flat_warp_id / dim_1;
+  const int idx_1 = flat_warp_id % dim_1;
+
+  const bf16_t* a_row = a + idx_0 * a_stride_0 + idx_1 * a_stride_1;
+  const bf16_t* b_row = b + idx_0 * b_stride_0 + idx_1 * b_stride_1;
+  uint8_t* out_row = reinterpret_cast<uint8_t*>(out + idx_0 * out_stride_0 + idx_1 * out_stride_1);
+
+  // a: 512 bf16 = 32 lanes * 16 bf16 (two uint4 loads per lane) -> 16 fp8 bytes (one uint4 store per lane)
+  const uint4* a_v = reinterpret_cast<const uint4*>(a_row);
+  const uint4 a0 = a_v[lane * 2];
+  const uint4 a1 = a_v[lane * 2 + 1];
+  // b: 64 bf16 = 32 lanes * 2 bf16 (one uint32_t load per lane) -> 2 fp8 bytes (one uint16_t store per lane)
+  const uint32_t b0 = reinterpret_cast<const uint32_t*>(b_row)[lane];
+
+  PDLTriggerSecondary<kUsePDL>();
+
+  uint4 out_a;
+  out_a.x = cvt_bf16x4_to_fp8x4(make_uint2(a0.x, a0.y));
+  out_a.y = cvt_bf16x4_to_fp8x4(make_uint2(a0.z, a0.w));
+  out_a.z = cvt_bf16x4_to_fp8x4(make_uint2(a1.x, a1.y));
+  out_a.w = cvt_bf16x4_to_fp8x4(make_uint2(a1.z, a1.w));
+  reinterpret_cast<uint4*>(out_row)[lane] = out_a;
+
+  reinterpret_cast<uint16_t*>(out_row + A_LAST_DIM)[lane] = cvt_bf16x2_to_fp8x2(b0);
+}
+
+template <bool kUsePDL>
+struct ConcatMlaAbsorbQFp8Kernel {
+  static void run(tvm::ffi::TensorView a, tvm::ffi::TensorView b, tvm::ffi::TensorView out) {
+    using namespace host;
+    auto N0 = SymbolicSize{"dim_0"};
+    auto N1 = SymbolicSize{"dim_1"};
+    auto D_a = SymbolicSize{"a_last_dim"};
+    auto D_b = SymbolicSize{"b_last_dim"};
+    auto D_out = SymbolicSize{"out_last_dim"};
+    auto S0_a = SymbolicSize{"a_stride_0"};
+    auto S1_a = SymbolicSize{"a_stride_1"};
+    auto S0_b = SymbolicSize{"b_stride_0"};
+    auto S1_b = SymbolicSize{"b_stride_1"};
+    auto S0_out = SymbolicSize{"out_stride_0"};
+    auto S1_out = SymbolicSize{"out_stride_1"};
+    auto device = SymbolicDevice{};
+    D_a.set_value(A_LAST_DIM);
+    D_b.set_value(B_LAST_DIM);
+    D_out.set_value(OUT_LAST_DIM);
+    TensorMatcher({N0, N1, D_a}).with_strides({S0_a, S1_a, 1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(a);
+    TensorMatcher({N0, N1, D_b}).with_strides({S0_b, S1_b, 1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(b);
+    TensorMatcher({N0, N1, D_out}).with_strides({S0_out, S1_out, 1}).with_dtype<fp8_e4m3_t>().with_device<kDLCUDA>(device).verify(out);
+    const int dim_0 = static_cast<int>(N0.unwrap());
+    const int dim_1 = static_cast<int>(N1.unwrap());
+    const int num_items = dim_0 * dim_1;
+    if (num_items == 0) return;
+    constexpr int num_warps_per_block = 8;
+    const int grid_size = div_ceil(num_items, num_warps_per_block);
+    const int block_size = num_warps_per_block * 32;
+    LaunchKernel(grid_size, block_size, device.unwrap()).enable_pdl(kUsePDL)(
+        concat_mla_absorb_q_fp8_kernel<kUsePDL>,
+        static_cast<const bf16_t*>(a.data_ptr()),
+        static_cast<const bf16_t*>(b.data_ptr()),
+        static_cast<fp8_e4m3_t*>(out.data_ptr()),
+        num_items,
+        dim_1,
+        S0_a.unwrap(),
+        static_cast<int>(S1_a.unwrap()),
+        S0_b.unwrap(),
+        static_cast<int>(S1_b.unwrap()),
+        S0_out.unwrap(),
+        static_cast<int>(S1_out.unwrap()));
+  }
+};
+
 }  // namespace sglang

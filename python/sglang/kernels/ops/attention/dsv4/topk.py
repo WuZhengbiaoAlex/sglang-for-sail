@@ -126,6 +126,7 @@ def _jit_ppu_split_topk_bf16_module():
             ("partial", "PPUTopKSplitBF16Optimized::partial"),
             ("merge", "PPUTopKSplitBF16Optimized::merge"),
             ("direct", "PPUTopKSplitBF16Optimized::direct"),
+            ("dcp_candidates", "PPUTopKSplitBF16Optimized::dcp_candidates"),
         ],
     )
 
