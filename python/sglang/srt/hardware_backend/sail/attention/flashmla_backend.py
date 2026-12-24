@@ -84,10 +84,34 @@ class SailFlashMLABackend(FlashMLABackend):
             raise NotImplementedError(
                 "FP8 KV cache is not supported by FlashMLA on SAIL."
             )
+        layer_types = getattr(hf_config, "layer_types", None)
+        all_sliding = bool(layer_types) and all(
+            lt == "sliding_attention" for lt in layer_types
+        )
         self._direct_window_indices = bool(
-            self.is_dflash_mla_sliding_only
+            self.is_dflash_mla_draft
+            and all_sliding
             and envs.SGLANG_SAIL_DFLASH_DIRECT_WINDOW_INDICES.get()
         )
+        self._compact_draft_window: Optional[int] = None
+        self._draft_kv_ring = None
+
+    def set_compact_draft_window(self, window: Optional[int]) -> None:
+        self._compact_draft_window = window
+
+    def set_draft_kv_ring(self, ring) -> None:
+        self._draft_kv_ring = ring
+
+    def _window_key_positions(
+        self, layer: RadixAttention, forward_batch: ForwardBatch, bs: int, rows: int
+    ) -> tuple[torch.Tensor, int]:
+        if self._compact_draft_window is None:
+            return forward_batch.positions[:rows], layer.sliding_window_size
+        rows_per_req = rows // bs
+        offsets = torch.arange(rows_per_req, device=forward_batch.positions.device)
+        local = forward_batch.seq_lens[:bs].to(torch.int64).unsqueeze(1) + offsets
+        window_left = min(layer.sliding_window_size, self._compact_draft_window)
+        return local.reshape(-1), window_left
 
     def init_cuda_graph_state(
         self,
@@ -137,12 +161,8 @@ class SailFlashMLABackend(FlashMLABackend):
             or forward_batch.forward_mode.is_draft_extend_v2()
         ):
             bs = forward_batch.batch_size
-            dummy_block_kv = torch.empty(
-                (bs, 1), dtype=torch.int32, device=self.device
-            )
-            self.forward_metadata = FlashMLADecodeMetadata(
-                None, None, dummy_block_kv
-            )
+            dummy_block_kv = torch.empty((bs, 1), dtype=torch.int32, device=self.device)
+            self.forward_metadata = FlashMLADecodeMetadata(None, None, dummy_block_kv)
             return
         super().init_forward_metadata(forward_batch)
 
@@ -199,15 +219,21 @@ class SailFlashMLABackend(FlashMLABackend):
         ):
             indices, counts, row_indptr = cache[4:]
         else:
+            ring = self._draft_kv_ring
+            positions, window_left = self._window_key_positions(
+                layer, forward_batch, bs, rows
+            )
             indices, counts = mla_window_sparse_indices(
                 req_to_token=self.req_to_token,
                 req_pool_indices=forward_batch.req_pool_indices[:bs],
-                positions=forward_batch.positions[:rows],
-                window_left=layer.sliding_window_size,
-                dcp_size=parallel.dcp_size if parallel.dcp_enabled else 1,
-                dcp_rank=parallel.dcp_rank if parallel.dcp_enabled else 0,
+                positions=positions,
+                window_left=window_left,
+                dcp_size=parallel.attn_dcp_size,
+                dcp_rank=parallel.attn_dcp_rank,
                 page_size=self.page_size,
-                v2p=self.runner_ids.full_v2p_table,
+                v2p=None if ring is not None else self.runner_ids.full_v2p_table,
+                ring_rows_per_req=ring.rows_per_req if ring is not None else 0,
+                min_pos=ring.min_pos if ring is not None else None,
                 # Generate the PPU-required alignment in the index kernel.
                 top_k_alignment=256,
             )
@@ -398,6 +424,11 @@ class SailFlashMLABackend(FlashMLABackend):
                 None,
             )
             return
+        if self._direct_window_indices:
+            raise RuntimeError(
+                "SGLANG_SAIL_DFLASH_DIRECT_WINDOW_INDICES=1 only supports "
+                f"TARGET_VERIFY/DRAFT_EXTEND_V2 graph capture/replay, got {forward_mode}."
+            )
 
         seq_lens = seq_lens[:bs]
         seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
@@ -463,10 +494,12 @@ class SailFlashMLABackend(FlashMLABackend):
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Reset the scheduler metadata before capture so that its lazy
         # initialization in the first kernel call is recorded into the graph.
-        if (
-            isinstance(self.forward_metadata, FlashMLADecodeMetadata)
-            and self.forward_metadata.flashmla_metadata is not None
-        ):
+        if isinstance(self.forward_metadata, FlashMLADecodeMetadata):
+            if (
+                self.is_dflash_mla_sliding_only or self._direct_window_indices
+            ) and self.forward_metadata.flashmla_metadata is None:
+                return
+            assert self.forward_metadata.flashmla_metadata is not None
             metadata = self.forward_metadata.flashmla_metadata
             metadata.have_initialized = False
             metadata.tile_scheduler_metadata = None

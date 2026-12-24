@@ -110,7 +110,7 @@ def tier2_fast_zero_fallback_mode() -> str:
     reconciliation sees the complete local mode and can never deadlock.
 
     Modes:
-      - 'off' (default): Standard Patch-28 zero-sync single-graph mode (0 CUDA syncs).
+      - 'off' (default): Standard Tier-2 zero-sync single-graph mode (0 CUDA syncs).
       - 'zerocopy': Zero-sync single-graph mode with direct bound LMHead logits
         buffer (eliminates the local_logits copy with 0 CUDA syncs when pointers match,
         falling back to a captured static graph of identical `cap_bs` on miss).
@@ -118,7 +118,7 @@ def tier2_fast_zero_fallback_mode() -> str:
         captured certified-only graph + 4-byte cross-TP consensus AllReduce +
         skip all 5 fallback kernels & 5 empty collectives when global_fb_count == 0).
     """
-    raw = os.environ.get("SGLANG_SAIL_DFLASH_FAST_ZERO_FALLBACK", "0").strip().lower()
+    raw = str(envs.SGLANG_SAIL_DFLASH_FAST_ZERO_FALLBACK.get()).strip().lower()
     if raw in ("", "0", "false", "off", "no"):
         if envs.SGLANG_SAIL_DFLASH_TIER2_BIND_LOGITS.get():
             return "zerocopy"
@@ -181,7 +181,7 @@ def estimate_zero_fallback_savings(
     pccl_latency_us: float = 35.0,
     skipped_kernel_launch_us: float = 6.0,
 ) -> dict[str, float]:
-    """First-principles byte and latency savings model for W5-A zero-fallback fast path.
+    """First-principles byte and latency savings model for zero-fallback fast path.
 
     Accounts for:
       1. Eliminated `static_local_logits` copy (2x HBM RW on [bs * block_size, valid_columns]).
@@ -212,12 +212,13 @@ def estimate_zero_fallback_savings(
         + ag_factor * shard_sums_bytes
     )
 
-    copy_saved_us = (logits_hbm_rw_bytes / (hbm_bw_gbps * 1e3)) if hbm_bw_gbps > 0 else 0.0
+    copy_saved_us = (
+        (logits_hbm_rw_bytes / (hbm_bw_gbps * 1e3)) if hbm_bw_gbps > 0 else 0.0
+    )
     if tp_size > 1:
         # 5 skipped collectives minus 1 added 4-byte consensus AllReduce -> net 4 collective latencies
-        coll_saved_us = (
-            4.0 * pccl_latency_us
-            + (skipped_coll_wire_bytes / (pccl_bw_gbps * 1e3) if pccl_bw_gbps > 0 else 0.0)
+        coll_saved_us = 4.0 * pccl_latency_us + (
+            skipped_coll_wire_bytes / (pccl_bw_gbps * 1e3) if pccl_bw_gbps > 0 else 0.0
         )
     else:
         coll_saved_us = 0.0
@@ -536,7 +537,7 @@ def global_cert_topk_sparse_q_sample_ex(
     row_M_out: Optional[torch.Tensor] = None,
     row_Z_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Patch 28 Kernel 2.2_ex: Global Top-64 merge + cert + writes global (M, Z) per row."""
+    """Tier-2 Kernel 2.2_ex: Global Top-64 merge + cert + writes global (M, Z) per row."""
     bs, block_size = int(candidates.shape[0]), int(candidates.shape[1])
     num_rows = bs * block_size
     device = candidates.device
@@ -606,7 +607,7 @@ def fb_coarse_hist(
     valid_columns: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Patch 28 Kernel 2.3a: Coarse 256-bin radix probability histogram."""
+    """Tier-2 Kernel 2.3a: Coarse 256-bin radix probability histogram."""
     if int(local_logits.shape[0]) == 0:
         return hist_prob
     _jit_tp_cert_topk_module().fb_coarse_hist(
@@ -637,7 +638,7 @@ def fb_fine_hist(
     valid_columns: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Patch 28 Kernel 2.3b: Resolve coarse cutoff c* and build fine 256-bin histogram."""
+    """Tier-2 Kernel 2.3b: Resolve coarse cutoff c* and build fine 256-bin histogram."""
     if int(local_logits.shape[0]) == 0:
         return hist_prob
     _jit_tp_cert_topk_module().fb_fine_hist(
@@ -675,7 +676,7 @@ def fb_resolve_tau_and_pdraft(
     vocab_start: int,
     block_size: int,
 ) -> None:
-    """Patch 28 Kernel 2.4: Resolve exact tau_u16/Z_filt, zero hist_prob, compute local p_draft."""
+    """Tier-2 Kernel 2.4: Resolve exact tau_u16/Z_filt, zero hist_prob, compute local p_draft."""
     if int(local_logits.shape[0]) == 0:
         return
     _jit_tp_cert_topk_module().fb_resolve_tau_and_pdraft(
@@ -717,7 +718,7 @@ def fb_verify_and_shard_sums(
     vocab_start: int,
     block_size: int,
 ) -> None:
-    """Patch 28 Kernel 2.5: Exact verification + FP64 per-shard (res_sum, p_sum)."""
+    """Tier-2 Kernel 2.5: Exact verification + FP64 per-shard (res_sum, p_sum)."""
     if int(candidates.shape[0]) == 0:
         return
     _jit_tp_cert_topk_module().fb_verify_and_shard_sums(
@@ -759,7 +760,7 @@ def fb_winning_shard_sample(
     block_size: int,
     my_tp_rank: int,
 ) -> None:
-    """Patch 28 Kernel 2.6: Deterministic winning-rank FP64 CDF bonus/residual sample."""
+    """Tier-2 Kernel 2.6: Deterministic winning-rank FP64 CDF bonus/residual sample."""
     if int(candidate_ids.shape[0]) == 0:
         return
     _jit_tp_cert_topk_module().fb_winning_shard_sample(
@@ -797,7 +798,7 @@ def fused_tier2_commit_accept(
     prefix_lens: Optional[torch.Tensor] = None,
     new_seq_lens_out: Optional[torch.Tensor] = None,
 ) -> None:
-    """Patch 28 Kernel 2.7: Fused merge of certified vs fallback + commit outputs."""
+    """Tier-2 Kernel 2.7: Fused merge of certified vs fallback + commit outputs."""
     if int(candidates.shape[0]) == 0:
         return
     write_new_seq_lens = prefix_lens is not None and new_seq_lens_out is not None
@@ -884,6 +885,24 @@ def _tp_all_gather_into_tensor(
         )
         return
     group.all_gather_into_tensor(output.view(-1), input_tensor.view(-1))
+
+
+def _tp_all_gather_last_dim(group: Any, tensor: torch.Tensor) -> torch.Tensor:
+    tp_size = _tp_world_size(group)
+    if tp_size <= 1:
+        return tensor
+    if hasattr(group, "all_gather"):
+        return group.all_gather(tensor, dim=-1)
+    contig = tensor.contiguous()
+    gathered = torch.empty(
+        (tp_size, *contig.shape), dtype=contig.dtype, device=contig.device
+    )
+    _tp_all_gather_into_tensor(group, gathered, contig)
+    ndim = contig.ndim
+    perm = list(range(1, ndim)) + [0, ndim]
+    return gathered.permute(*perm).reshape(
+        *contig.shape[:-1], tp_size * contig.shape[-1]
+    )
 
 
 def _tp_all_reduce_sum_inplace(group: Any, tensor: torch.Tensor) -> None:
@@ -975,6 +994,21 @@ class Tier2Workspace:
         return local_view, gathered_view, self.fallback_mask[:bs]
 
 
+def _is_deterministic_inference() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        return bool(
+            getattr(
+                getattr(get_exec(), "deterministic", None),
+                "enable_deterministic_inference",
+                False,
+            )
+        )
+    except (RuntimeError, ValueError, LookupError):
+        return False
+
+
 def can_use_tier2_certified_sampling(
     *,
     local_logits: torch.Tensor,
@@ -1049,6 +1083,8 @@ def can_use_tier2_certified_sampling(
         is not None
         or bool(getattr(sampling_info, "need_min_p_sampling", False))
         or bool(getattr(sampling_info, "has_watermark_candidates", False))
+        or getattr(sampling_info, "sampling_seed", None) is not None
+        or _is_deterministic_inference()
     ):
         return False
 
@@ -1059,7 +1095,7 @@ def can_use_tier2_certified_sampling(
     if not need_top_p and not need_top_k:
         return False
 
-    # Patch 28 zero-sync radix fallback handles top_k <= 64 (certified in K2.2)
+    # Tier-2 zero-sync radix fallback handles top_k <= 64 (certified in K2.2)
     # and top_k <= 0 / top_k >= vocab_size (full-vocab top_p / softmax), but NOT
     # intermediate 64 < top_k < vocab_size. Check strictly on CPU (ZERO .item()!).
     if use_nosync and need_top_k:
@@ -1081,7 +1117,10 @@ def can_use_tier2_certified_sampling(
             top_ks_cpu = getattr(sampling_info, "top_ks_cpu", None)
             if top_ks_cpu is None:
                 raw_top_ks = getattr(sampling_info, "top_ks", None)
-                if isinstance(raw_top_ks, torch.Tensor) and raw_top_ks.device.type == "cpu":
+                if (
+                    isinstance(raw_top_ks, torch.Tensor)
+                    and raw_top_ks.device.type == "cpu"
+                ):
                     top_ks_cpu = raw_top_ks
             resolved_max_top_k = (
                 max_top_k
@@ -1133,13 +1172,15 @@ def tp_certified_topk_selector_accept(
         bitwise-identical gathered `(m_r, Z_r, top64)` and sampling params
         (zero dependence on RNG).
     """
-    from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
+    from sglang.srt.speculative.dflash_utils import (
+        build_speculative_verify_target_probs,
+    )
 
     bs, block_size = candidates.shape
     gamma = block_size - 1
     num_rows = bs * block_size
     device = local_logits.device
-    tp_size = int(group.world_size) if group is not None else 1
+    tp_size = _tp_world_size(group)
 
     if uniform_samples is None:
         uniform_samples = torch.rand((bs, gamma), dtype=torch.float32, device=device)
@@ -1165,7 +1206,7 @@ def tp_certified_topk_selector_accept(
 
     # 2. Tiny single collective (~232 KB/rank -> ~1.86 MB total @ 88/DP).
     if tp_size > 1:
-        group.all_gather_into_tensor(gathered_pack.view(-1), local_pack.view(-1))
+        _tp_all_gather_into_tensor(group, gathered_pack, local_pack)
 
     # 3. Kernel 2.2: Global Top-64 merge + exact certificate + SMEM Sparse-q accept.
     accept_len = torch.empty((bs,), dtype=torch.int32, device=device)
@@ -1200,15 +1241,13 @@ def tp_certified_topk_selector_accept(
         fb_uni = uniform_samples.index_select(0, fb_seq_idx)
         fb_uni_final = uniform_samples_final.index_select(0, fb_seq_idx)
 
-        fb_temps = sampling_info.temperatures.index_select(0, fb_seq_idx)
+        fb_temps = sampling_info.temperatures.index_select(0, fb_seq_idx).reshape(-1)
         # Normalize raw T <= 0 rows in fallback to T=1.0, top_k=1 (SGLang greedy convention).
-        raw_greedy = fb_temps.reshape(-1) <= 0.0
-        fb_top_ks = sampling_info.top_ks.index_select(0, fb_seq_idx)
-        fb_top_ps = sampling_info.top_ps.index_select(0, fb_seq_idx)
+        raw_greedy = fb_temps <= 0.0
+        fb_top_ks = sampling_info.top_ks.index_select(0, fb_seq_idx).reshape(-1)
+        fb_top_ps = sampling_info.top_ps.index_select(0, fb_seq_idx).reshape(-1)
         if bool(raw_greedy.any().item()):
-            fb_temps = torch.where(
-                raw_greedy.view(-1, 1), torch.ones_like(fb_temps), fb_temps
-            )
+            fb_temps = torch.where(raw_greedy, torch.ones_like(fb_temps), fb_temps)
             fb_top_ks = torch.where(raw_greedy, torch.ones_like(fb_top_ks), fb_top_ks)
 
         fb_info = SimpleNamespace(
@@ -1235,7 +1274,7 @@ def tp_certified_topk_selector_accept(
             .contiguous()
         )
         if tp_size > 1:
-            fb_gathered = group.all_gather(fb_local, dim=-1)[:, :vocab_size]
+            fb_gathered = _tp_all_gather_last_dim(group, fb_local)[:, :vocab_size]
         else:
             fb_gathered = fb_local[:, :vocab_size]
         del fb_local
@@ -1290,7 +1329,7 @@ def tp_certified_topk_selector_accept(
 
 
 # ============================================================================
-# Patch 28: Zero-Sync, 100% Mathematically Exact Tier-2 Sampler + Graph Runner
+# Tier-2: Zero-Sync, 100% Mathematically Exact Tier-2 Sampler + Graph Runner
 # ============================================================================
 class Tier2NoSyncWorkspace:
     """Reusable static workspace for zero-sync Tier-2 (K2.1..K2.7).
@@ -1379,15 +1418,9 @@ class Tier2NoSyncWorkspace:
             self.cert_accept_len = torch.zeros(
                 (self.cap_bs,), dtype=torch.int32, device=dev
             )
-            self.cert_bonus = torch.zeros(
-                (self.cap_bs,), dtype=torch.int64, device=dev
-            )
-            self.row_M = torch.zeros(
-                (self.cap_rows,), dtype=torch.float32, device=dev
-            )
-            self.row_Z = torch.zeros(
-                (self.cap_rows,), dtype=torch.float32, device=dev
-            )
+            self.cert_bonus = torch.zeros((self.cap_bs,), dtype=torch.int64, device=dev)
+            self.row_M = torch.zeros((self.cap_rows,), dtype=torch.float32, device=dev)
+            self.row_Z = torch.zeros((self.cap_rows,), dtype=torch.float32, device=dev)
             # Zeroed ONCE at allocation; K2.4 maintains permanent-zero invariant.
             # Stored as Q16.48 int64 fixed-point so TP AllReduce(SUM) is 100%
             # bitwise identical across all TP ranks (no FP32 non-associativity).
@@ -1448,9 +1481,7 @@ class Tier2NoSyncWorkspace:
                 self.any_fallback_dev is None
                 or _canonical_device(self.any_fallback_dev.device) != dev
             ):
-                self.any_fallback_dev = torch.zeros(
-                    (1,), dtype=torch.int32, device=dev
-                )
+                self.any_fallback_dev = torch.zeros((1,), dtype=torch.int32, device=dev)
             if self.any_fallback_host is None:
                 self.any_fallback_host = torch.zeros(
                     (1,),
@@ -1872,7 +1903,7 @@ def tp_certified_topk_selector_accept_nosync(
     torch.Tensor,
     Optional[torch.Tensor],
 ]:
-    """Patch 28 zero-sync, 100% exact Tier-2 TP Certified Top-64 + Radix Fallback.
+    """Tier-2 zero-sync, 100% exact Tier-2 TP Certified Top-64 + Radix Fallback.
 
     When `fast_zero_fallback=False` (default): executes upfront RNG broadcast +
     K2.1..K2.7 with ZERO `.item()` / GPU->CPU syncs.
@@ -2074,13 +2105,13 @@ def _validate_bound_logits_tensor(
 
 
 class DFlashTier2GraphRunner:
-    """Dedicated tiny CUDA Graph runner for Patch 28 zero-sync Tier-2 sampling.
+    """Dedicated tiny CUDA Graph runner for Tier-2 zero-sync Tier-2 sampling.
 
     Captures one tiny CUDA Graph per bucket `cap_bs` in `capture_bs` over ONE
     shared static workspace sized to `max(capture_bs)`. Supports three modes via
     `fast_zero_fallback_mode` (default `'off'`):
 
-      - `'off'`: Standard Patch-28 zero-sync single-graph mode (0 CUDA syncs).
+      - `'off'`: Standard Tier-2 zero-sync single-graph mode (0 CUDA syncs).
       - `'zerocopy'`: Zero-sync single-graph mode with externally bound LMHead
         output buffers (`bound_local_logits`) skipping the logits copy whenever
         `(device, data_ptr, stride(0))` matches (0 CUDA syncs; on any local miss
@@ -2159,7 +2190,10 @@ class DFlashTier2GraphRunner:
 
         # Validate externally bound logits buffers (used strictly in 'zerocopy' mode).
         self._bound_local_logits: dict[int, torch.Tensor] = {}
-        if self.fast_zero_fallback_mode == "zerocopy" and bound_local_logits is not None:
+        if (
+            self.fast_zero_fallback_mode == "zerocopy"
+            and bound_local_logits is not None
+        ):
             for cap_bs in self.capture_bs:
                 cap_rows = cap_bs * self.block_size
                 cand = (
@@ -2460,9 +2494,7 @@ class DFlashTier2GraphRunner:
                 bound_buf = self._bound_local_logits.get(cap_bs)
                 if bound_buf is not None:
                     bound_g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(
-                        bound_g, pool=self.graph_pool, stream=stream
-                    ):
+                    with torch.cuda.graph(bound_g, pool=self.graph_pool, stream=stream):
                         _run_tier2_nosync_core(
                             local_logits=bound_buf[:cap_rows],
                             vocab_start=self.vocab_start,

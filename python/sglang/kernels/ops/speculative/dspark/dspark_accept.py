@@ -351,6 +351,12 @@ def accept_sampling_sparse_q(
         accept_len, cap_trim_lens = CapCorrectLen.execute(
             correct_len=accept_len, verify_lens=cutoff_verify_lens
         )
+        row_ids = torch.arange(bs, dtype=torch.long, device=device)
+        trimmed_bonus = candidates[
+            row_ids,
+            (accept_len.to(torch.long) + 1).clamp(max=candidates.shape[1] - 1),
+        ].to(torch.int64)
+        bonus = torch.where(cap_trim_lens > 0, trimmed_bonus, bonus)
     else:
         cap_trim_lens = torch.zeros_like(accept_len)
     return accept_len, bonus, cap_trim_lens

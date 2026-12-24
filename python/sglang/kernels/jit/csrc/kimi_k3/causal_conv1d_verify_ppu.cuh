@@ -17,22 +17,23 @@
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda_bf16.h>
-#include <cuda_runtime_api.h>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
 #include <type_traits>
 
 namespace sglang::causal_conv1d_verify_ppu {
 
-constexpr int kThreads = 128;            // 4 warps per CTA
-constexpr int kVec = 4;                  // 4 BF16 channels per thread (8B uint2 -> 256B/warp)
-constexpr int kBlockD = kThreads * kVec; // 512 channels per CTA (exact divisor of 4608)
+constexpr int kThreads = 128;             // 4 warps per CTA
+constexpr int kVec = 4;                   // 4 BF16 channels per thread (8B uint2 -> 256B/warp)
+constexpr int kBlockD = kThreads * kVec;  // 512 channels per CTA (exact divisor of 4608)
 
 struct Params {
   const __nv_bfloat16* __restrict__ x;
@@ -83,13 +84,8 @@ __device__ __forceinline__ float silu_f32(float v) {
 }
 
 template <typename WeightT>
-__device__ __forceinline__ void load_weights_4ch(
-    const void* __restrict__ weight_raw,
-    int32_t d_col,
-    float4& w0,
-    float4& w1,
-    float4& w2,
-    float4& w3) {
+__device__ __forceinline__ void
+load_weights_4ch(const void* __restrict__ weight_raw, int32_t d_col, float4& w0, float4& w1, float4& w2, float4& w3) {
   if constexpr (std::is_same_v<WeightT, float>) {
     const float* wp = static_cast<const float*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
     const float4 r0 = *reinterpret_cast<const float4*>(wp + 0);
@@ -101,8 +97,7 @@ __device__ __forceinline__ void load_weights_4ch(
     w2 = make_float4(r0.z, r1.z, r2.z, r3.z);
     w3 = make_float4(r0.w, r1.w, r2.w, r3.w);
   } else {
-    const __nv_bfloat16* wp =
-        static_cast<const __nv_bfloat16*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
+    const __nv_bfloat16* wp = static_cast<const __nv_bfloat16*>(weight_raw) + static_cast<int64_t>(d_col) * 4;
     const float4 r0 = u2_to_f4(*reinterpret_cast<const uint2*>(wp + 0));
     const float4 r1 = u2_to_f4(*reinterpret_cast<const uint2*>(wp + 4));
     const float4 r2 = u2_to_f4(*reinterpret_cast<const uint2*>(wp + 8));
@@ -114,9 +109,8 @@ __device__ __forceinline__ void load_weights_4ch(
   }
 }
 
-__device__ __forceinline__ float4 conv4_silu(
-    float4 c0, float4 c1, float4 c2, float4 c3,
-    float4 w0, float4 w1, float4 w2, float4 w3) {
+__device__ __forceinline__ float4
+conv4_silu(float4 c0, float4 c1, float4 c2, float4 c3, float4 w0, float4 w1, float4 w2, float4 w3) {
   float4 acc;
   acc.x = silu_f32(fmaf(w3.x, c3.x, fmaf(w2.x, c2.x, fmaf(w1.x, c1.x, w0.x * c0.x))));
   acc.y = silu_f32(fmaf(w3.y, c3.y, fmaf(w2.y, c2.y, fmaf(w1.y, c1.y, w0.y * c0.y))));
@@ -126,8 +120,7 @@ __device__ __forceinline__ float4 conv4_silu(
 }
 
 template <int kT, typename WeightT, bool kDedupInter, bool kUpdateConvState>
-__global__ __launch_bounds__(kThreads) void causal_conv1d_verify_kernel(
-    const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads) void causal_conv1d_verify_kernel(const __grid_constant__ Params p) {
   const int32_t d_col = (static_cast<int32_t>(blockIdx.y) * kThreads + static_cast<int32_t>(threadIdx.x)) * kVec;
   if (d_col >= p.D) return;
 
@@ -163,8 +156,7 @@ __global__ __launch_bounds__(kThreads) void causal_conv1d_verify_kernel(
 
     const int32_t inter_slot = p.inter_state_indices[b];
     if (inter_slot >= 0 && inter_slot < p.inter_slots) {
-      __nv_bfloat16* inter_base =
-          p.inter_conv + static_cast<int64_t>(inter_slot) * p.stride_inter_slot + d_col;
+      __nv_bfloat16* inter_base = p.inter_conv + static_cast<int64_t>(inter_slot) * p.stride_inter_slot + d_col;
       if constexpr (kDedupInter) {
         // Compact sliding-window buffer [T+2, D]:
         //   row 0 = conv_state[1], row 1 = conv_state[2], row t+2 = x[t].
@@ -238,8 +230,7 @@ void run(
   using namespace host;
 
   RuntimeCheck(
-      x.ndim() == 2 && weight.ndim() == 2 && conv_states.ndim() == 3 &&
-          inter_conv.ndim() == 4 && out.ndim() == 2 &&
+      x.ndim() == 2 && weight.ndim() == 2 && conv_states.ndim() == 3 && inter_conv.ndim() == 4 && out.ndim() == 2 &&
           conv_state_indices.ndim() == 1 && inter_state_indices.ndim() == 1,
       "causal_conv1d_verify_ppu: unexpected tensor rank");
 
@@ -258,9 +249,7 @@ void run(
   RuntimeCheck(
       inter_conv.size(1) >= T && inter_conv.size(2) == 3 && inter_conv.size(3) == D,
       "causal_conv1d_verify_ppu: inter_conv must be [spec_slots, >=T, 3, D]");
-  RuntimeCheck(
-      inter_state_indices.size(0) == B,
-      "causal_conv1d_verify_ppu: inter_state_indices length mismatch");
+  RuntimeCheck(inter_state_indices.size(0) == B, "causal_conv1d_verify_ppu: inter_state_indices length mismatch");
   RuntimeCheck(
       out.size(0) == static_cast<int64_t>(B) * T && out.size(1) == D && out.stride(1) == 1 && out.stride(0) == D,
       "causal_conv1d_verify_ppu: out must be contiguous [B*T, D]");
@@ -276,8 +265,7 @@ void run(
           (inter_conv.stride(0) % kVec) == 0 && (reinterpret_cast<uintptr_t>(inter_conv.data_ptr()) % 8) == 0,
       "causal_conv1d_verify_ppu: inter_conv must be 8B aligned with strides % 4 == 0");
   RuntimeCheck(
-      (reinterpret_cast<uintptr_t>(out.data_ptr()) % 8) == 0,
-      "causal_conv1d_verify_ppu: out must be 8B aligned");
+      (reinterpret_cast<uintptr_t>(out.data_ptr()) % 8) == 0, "causal_conv1d_verify_ppu: out must be 8B aligned");
   const bool w_fp32 = (weight.dtype().code == kDLFloat && weight.dtype().bits == 32);
   const bool w_bf16 = (weight.dtype().code == kDLBfloat && weight.dtype().bits == 16);
   RuntimeCheck(w_fp32 || w_bf16, "causal_conv1d_verify_ppu: weight must be float32 or bfloat16");
@@ -285,9 +273,8 @@ void run(
       weight.is_contiguous() && (reinterpret_cast<uintptr_t>(weight.data_ptr()) % (w_fp32 ? 16u : 8u)) == 0u,
       "causal_conv1d_verify_ppu: weight must be contiguous and vector-aligned");
   RuntimeCheck(
-      x.dtype().code == kDLBfloat && x.dtype().bits == 16 &&
-          conv_states.dtype().code == kDLBfloat && conv_states.dtype().bits == 16 &&
-          inter_conv.dtype().code == kDLBfloat && inter_conv.dtype().bits == 16 &&
+      x.dtype().code == kDLBfloat && x.dtype().bits == 16 && conv_states.dtype().code == kDLBfloat &&
+          conv_states.dtype().bits == 16 && inter_conv.dtype().code == kDLBfloat && inter_conv.dtype().bits == 16 &&
           out.dtype().code == kDLBfloat && out.dtype().bits == 16,
       "causal_conv1d_verify_ppu: x, conv_states, inter_conv, and out must be bfloat16");
   RuntimeCheck(
@@ -295,6 +282,14 @@ void run(
           conv_state_indices.dtype().code == kDLInt && conv_state_indices.dtype().bits == 32 &&
           inter_state_indices.dtype().code == kDLInt && inter_state_indices.dtype().bits == 32,
       "causal_conv1d_verify_ppu: state indices must be contiguous int32");
+  const DLDevice dev = x.device();
+  auto same_gpu = [dev](const tvm::ffi::TensorView& t) {
+    return t.device().device_type == kDLCUDA && t.device().device_id == dev.device_id;
+  };
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && same_gpu(weight) && same_gpu(conv_states) && same_gpu(conv_state_indices) &&
+          same_gpu(inter_conv) && same_gpu(inter_state_indices) && same_gpu(out),
+      "causal_conv1d_verify_ppu: all tensors must reside on the same GPU device");
 
   const bool dedup_inter = (inter_conv.stride(1) == inter_conv.stride(2));
 
@@ -318,7 +313,6 @@ void run(
   p.inter_slots = static_cast<int32_t>(inter_conv.size(0));
 
   const uint32_t grid_d = static_cast<uint32_t>((D + kBlockD - 1) / kBlockD);
-  const auto dev = x.device();
   uint32_t grid_b = static_cast<uint32_t>(B);
   const int sm_count = cached_sm_count(dev.device_id);
   if (sm_count > 0) {

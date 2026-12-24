@@ -2957,9 +2957,14 @@ class DeepseekSparseAttnBackend(
                     bs,
                 )
 
+            full_kv_pool = getattr(
+                self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+            )
             skip_full_refresh = (
                 metadata.indexer_request_shard is not None
                 and forward_mode.is_target_verify()
+                and getattr(full_kv_pool, "use_fp4_indexer", False)
+                and self.attn_dcp_size == 1
                 and _skip_redundant_shard_refresh()
             )
             if not skip_full_refresh:
@@ -3064,18 +3069,13 @@ class DeepseekSparseAttnBackend(
                     metadata.dsa_seqlens_expanded,
                     bs,
                 )
-            skip_full_refresh = (
-                metadata.indexer_request_shard is not None
-                and forward_mode.is_target_verify()
-                and _skip_redundant_shard_refresh()
-            )
-            if not skip_full_refresh:
-                self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
-                self._refresh_topk_v2_plan(metadata)
+            self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
+            self._refresh_topk_v2_plan(metadata)
             if metadata.paged_mqa_ctx_lens_2d is None:
                 object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
             else:
                 metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+            self._refresh_indexer_request_shard(metadata, forward_mode, num_padding=0)
         elif _IS_GFX95:
             lens = dsa_backend_hip.sharded_index_k_ctx_lens(
                 self,

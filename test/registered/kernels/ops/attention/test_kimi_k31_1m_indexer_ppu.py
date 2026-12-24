@@ -1,27 +1,5 @@
-#!/usr/bin/env python3
-"""Standalone 1-GPU PPU Silicon Microbenchmark & Bit-Exactness Suite for Patch 27.
-
-Covers:
-  (a) Patch 27C: ``verify.py`` (page-strided + request-coalesced grid) vs Patch 25
-      across heterogeneous lengths (0, 63, 64, 65, 131008, 131071, 131072, 160000,
-      1048500) including exact 64-token page-boundary crossing across draft_pos=0..4.
-  (b) Patch 27A + 27B-2: ``fp8_fp4_paged_mqa_logits`` (and optional ``fp8`` BF16) +
-      ``topk_transform_paged_v2_bf16`` + ``map_logical_topk_to_physical_triton`` at
-      local_rows in [10, 20, 40, 55], kv_len=131072 across:
-        - width=135296 (128K reference)
-        - width=1048704 (baseline 1M, Patch 27A=0, Patch 27B-2=0)
-        - width=1048704 + Patch 27A
-        - width=1048704 + Patch 27A + Patch 27B-2 (pad in {0, 8192, 16384, 32768, 65536})
-      reporting exact ms x 24 layers and bit-exact Top-2048 set & physical-index match.
-  (c) Patch 27A/B-2/C/D/E pure-Python gating logic tests (also runnable on CPU via
-      ``--cpu-only``), plus optional single-GPU full-SM vs capped-SM o_proj GEMM timing.
-
-Usage on 1 PPU GPU inside the SGLang container:
-  python3 test/registered/kernels/ops/attention/test_kimi_k31_1m_indexer_ppu.py
-
-Usage on CPU (gating logic unit tests only):
-  python3 test/registered/kernels/ops/attention/test_kimi_k31_1m_indexer_ppu.py --cpu-only
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""1-GPU PPU Silicon Verification & Microbenchmark Suite for 1M Indexer & Metadata."""
 
 from __future__ import annotations
 
@@ -30,9 +8,12 @@ import math
 import os
 import sys
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from sglang.test.ci.ci_register import register_ppu_ci
+
+if TYPE_CHECKING:
+    import torch
 
 register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
@@ -61,29 +42,20 @@ def temp_env(**updates: Optional[str]):
 # (c) Pure-Python Gating Logic Tests (CPU-safe, runs everywhere)
 # ---------------------------------------------------------------------------
 def test_gating_logic() -> None:
-    print("=== [Test C] Patch 27A/B-2/C/D/E Env & Gating Logic ===")
+    print("=== [Test C] 1M Indexer & Metadata Env & Gating Logic ===")
 
-    # Ensure local repo python/ is importable if invoked directly from repo root.
-    repo_python = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "python")
+    import sglang.srt.layers.attention.dsa.dsa_indexer as _di
+    import sglang.srt.layers.attention.dsa_backend as _db
+    from sglang.kernels.ops.attention.dsa.metadata import (
+        _verify_page_grid_opt_enabled,
     )
-    if os.path.isdir(repo_python) and repo_python not in sys.path:
-        sys.path.insert(0, repo_python)
-
-    # 1. SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M (opt-in, default False)
-    def _parse_bool_default_false(env_name: str) -> bool:
-        raw = os.environ.get(env_name, "0").strip().lower()
-        return raw in ("1", "true", "yes", "on")
-
-    try:
-        from sglang.kernels.ops.attention.dsv4.topk import (
-            _ppu_split_topk_bf16_1m_enabled,
-        )
-    except Exception as e:
-        print(f"  [note] direct import of topk.py skipped ({type(e).__name__}: {e}); checking contract")
-        _ppu_split_topk_bf16_1m_enabled = lambda: _parse_bool_default_false(
-            "SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M"
-        )
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        _ppu_split_topk_bf16_1m_enabled,
+    )
+    from sglang.srt.layers.communication.k31_ppu_gemm_rs import (
+        _parse_reserve_sm_min_m,
+        _should_reserve_sms_for_eplb,
+    )
 
     with temp_env(SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M=None):
         assert _ppu_split_topk_bf16_1m_enabled() is False
@@ -93,64 +65,33 @@ def test_gating_logic() -> None:
         assert _ppu_split_topk_bf16_1m_enabled() is False
     print("  [PASS] SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M env gating")
 
-    # 2. Patch 27B-2: SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD
-    # Test math directly and via dsa_indexer._ppu_dsa_logits_stride_pad when importable.
-    def _ref_stride_pad(max_seq_len: int, elem_bytes: int = 2) -> int:
-        if max_seq_len < 262144:
-            return 0
-        raw = os.environ.get("SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD", "0").strip().lower()
-        if not raw or raw in ("0", "false", "no", "off"):
-            return 0
-        if raw == "auto":
-            aligned_stride_bytes = ((max_seq_len + 511) // 512) * 512 * elem_bytes
-            rem = aligned_stride_bytes % (2 * 1024 * 1024)
-            return 16384 if (rem <= 4096 or (2 * 1024 * 1024 - rem) <= 4096) else 0
-        try:
-            pad = int(raw)
-        except ValueError:
-            return 0
-        return 0 if pad <= 0 else ((pad + 511) // 512) * 512
-
-    stride_pad_fn = _ref_stride_pad
-    try:
-        import sglang.srt.layers.attention.dsa.dsa_indexer as _di
-
-        if _di.is_sail():
-            stride_pad_fn = _di._ppu_dsa_logits_stride_pad
-    except Exception as e:
-        print(f"  [note] direct import of dsa_indexer.py skipped ({type(e).__name__}: {e}); testing exact math")
-
     # Verify L2 aliasing arithmetic at 1M (1,048,704)
     aligned_1m_bytes = ((1_048_704 + 511) // 512) * 512 * 2
-    assert aligned_1m_bytes == 2_098_176, f"Unexpected 1M aligned stride: {aligned_1m_bytes}"
+    assert aligned_1m_bytes == 2_098_176, (
+        f"Unexpected 1M aligned stride: {aligned_1m_bytes}"
+    )
     assert aligned_1m_bytes % (2 * 1024 * 1024) == 1024
 
-    with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD=None):
-        assert stride_pad_fn(1_048_704, 2) == 0
-    with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="0"):
-        assert stride_pad_fn(1_048_704, 2) == 0
-    with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="auto"):
-        assert stride_pad_fn(135_296, 2) == 0       # < 256K -> disabled
-        assert stride_pad_fn(1_048_576, 2) == 16384  # 2 MiB exact -> stagger
-        assert stride_pad_fn(1_048_704, 2) == 16384  # 2 MiB + 1 KiB -> stagger
-        assert stride_pad_fn(1_065_088, 2) == 0      # 2 MiB + 33 KiB -> already staggered
-    with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="32768"):
-        assert stride_pad_fn(135_296, 2) == 0
-        assert stride_pad_fn(1_048_704, 2) == 32768
-    with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="1000"):
-        assert stride_pad_fn(1_048_704, 2) == 1024   # aligned up to 512
-    print("  [PASS] Patch 27B-2 env & L2-aliasing stride math (SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD)")
+    if _di.is_sail():
+        with temp_env(SGLANG_SAIL_DSA_SPLIT_TOPK_BF16="1"):
+            with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD=None):
+                assert _di._ppu_dsa_logits_stride_pad(1_048_704, 2) == 0
+            with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="0"):
+                assert _di._ppu_dsa_logits_stride_pad(1_048_704, 2) == 0
+            with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="auto"):
+                assert _di._ppu_dsa_logits_stride_pad(135_296, 2) == 0
+                assert _di._ppu_dsa_logits_stride_pad(1_048_576, 2) == 16384
+                assert _di._ppu_dsa_logits_stride_pad(1_048_704, 2) == 16384
+                assert _di._ppu_dsa_logits_stride_pad(1_065_088, 2) == 0
+            with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="32768"):
+                assert _di._ppu_dsa_logits_stride_pad(135_296, 2) == 0
+                assert _di._ppu_dsa_logits_stride_pad(1_048_704, 2) == 32768
+            with temp_env(SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD="1000"):
+                assert _di._ppu_dsa_logits_stride_pad(1_048_704, 2) == 1024
+        print(
+            "  [PASS] SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD env & L2-aliasing stride math"
+        )
 
-    # 3. SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT (opt-in, default False)
-    try:
-        from sglang.kernels.ops.attention.dsa.metadata import (
-            _verify_page_grid_opt_enabled,
-        )
-    except Exception as e:
-        print(f"  [note] direct import of metadata.py skipped ({type(e).__name__}: {e})")
-        _verify_page_grid_opt_enabled = lambda: _parse_bool_default_false(
-            "SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT"
-        )
     with temp_env(SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT=None):
         assert _verify_page_grid_opt_enabled() is False
     with temp_env(SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT="1"):
@@ -159,51 +100,18 @@ def test_gating_logic() -> None:
         assert _verify_page_grid_opt_enabled() is False
     print("  [PASS] SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT env gating")
 
-    # 4. SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH (opt-in, default False)
-    try:
-        import sglang.srt.layers.attention.dsa_backend as _db
-
-        _skip_redundant_shard_refresh = (
-            _db._skip_redundant_shard_refresh
-            if _db._is_sail
-            else (lambda: _parse_bool_default_false("SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH"))
-        )
-    except Exception as e:
-        print(f"  [note] direct import of dsa_backend.py skipped ({type(e).__name__}: {e})")
-        _skip_redundant_shard_refresh = lambda: _parse_bool_default_false(
-            "SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH"
-        )
-    with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH=None):
-        assert _skip_redundant_shard_refresh() is False
-    with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH="1"):
-        assert _skip_redundant_shard_refresh() is True
-    with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH="0"):
-        assert _skip_redundant_shard_refresh() is False
-    print("  [PASS] SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH env gating")
-
-    # 5. Patch 27E: k31_ppu_gemm_rs SM reservation gating
-    try:
-        from sglang.srt.layers.communication.k31_ppu_gemm_rs import (
-            _parse_reserve_sm_min_m,
-            _should_reserve_sms_for_eplb,
-        )
-    except Exception as e:
-        print(f"  [note] direct import of k31_ppu_gemm_rs.py skipped ({type(e).__name__}: {e})")
-
-        def _parse_reserve_sm_min_m(default: int = 640) -> int:
-            raw = os.environ.get("SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M", "").strip()
-            if not raw:
-                return default
-            try:
-                return max(0, int(raw))
-            except ValueError:
-                return default
-
-        def _should_reserve_sms_for_eplb(num_rows: int, *, eplb_active: bool, min_m: int) -> bool:
-            return eplb_active and num_rows >= min_m
+    if _db._is_sail:
+        with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH=None):
+            assert _db._skip_redundant_shard_refresh() is False
+        with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH="1"):
+            assert _db._skip_redundant_shard_refresh() is True
+        with temp_env(SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH="0"):
+            assert _db._skip_redundant_shard_refresh() is False
+        print("  [PASS] SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH env gating")
 
     with temp_env(SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M=None):
         assert _parse_reserve_sm_min_m(640) == 640
+        assert _parse_reserve_sm_min_m() == 960
     with temp_env(SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M="0"):
         assert _parse_reserve_sm_min_m(640) == 0
     with temp_env(SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M="960"):
@@ -219,10 +127,10 @@ def test_gating_logic() -> None:
         assert _should_reserve_sms_for_eplb(m, eplb_active=True, min_m=640) is False
     for m in (640, 960, 1280):
         assert _should_reserve_sms_for_eplb(m, eplb_active=True, min_m=640) is True
-    # ABBA override min_m=0: cap all M when EPLB is active
+    # Override min_m=0: cap all M when EPLB is active
     for m in (80, 160, 320, 640):
         assert _should_reserve_sms_for_eplb(m, eplb_active=True, min_m=0) is True
-    print("  [PASS] Patch 27E EPLB + M>=640 SM reservation gating")
+    print("  [PASS] EPLB SM reservation gating")
 
 
 # ---------------------------------------------------------------------------
@@ -245,10 +153,13 @@ def _bench_cuda_ms(fn, warmup: int = 10, iters: int = 50) -> float:
 
 
 # ---------------------------------------------------------------------------
-# (a) Patch 27C: verify.py Bit-Exactness & Latency Benchmark
+# (a) Fused metadata verify.py Bit-Exactness & Latency Benchmark
 # ---------------------------------------------------------------------------
-def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True) -> None:
+def _run_and_bench_verify_page_grid_opt(
+    iters: int = 100, run_bench: bool = True
+) -> None:
     import torch
+
     from sglang.kernels.ops.attention.dsa.metadata import (
         fused_dsa_target_verify_metadata,
     )
@@ -276,7 +187,10 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
         # Only populate page-start tokens + tail so allocation is fast and deterministic.
         page_ids_base = (
             torch.arange(max_pages, dtype=torch.int32, device=device)[None, :]
-            + (torch.arange(num_pool_reqs, dtype=torch.int32, device=device)[:, None] * 17)
+            + (
+                torch.arange(num_pool_reqs, dtype=torch.int32, device=device)[:, None]
+                * 17
+            )
             + 3
         )
         req_to_token = torch.empty(
@@ -292,9 +206,15 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
         def _run_mode(opt_flag: str):
             cache_seqlens = torch.full((bs,), -99, dtype=torch.int32, device=device)
             cu_seqlens_k = torch.full((bs + 1,), -99, dtype=torch.int32, device=device)
-            seqlens_expanded = torch.full((expanded_size,), -99, dtype=torch.int32, device=device)
-            dsa_cache_seqlens = torch.full((expanded_size,), -99, dtype=torch.int32, device=device)
-            dsa_cu_seqlens_k = torch.full((expanded_size + 1,), -99, dtype=torch.int32, device=device)
+            seqlens_expanded = torch.full(
+                (expanded_size,), -99, dtype=torch.int32, device=device
+            )
+            dsa_cache_seqlens = torch.full(
+                (expanded_size,), -99, dtype=torch.int32, device=device
+            )
+            dsa_cu_seqlens_k = torch.full(
+                (expanded_size + 1,), -99, dtype=torch.int32, device=device
+            )
             real_page_table = torch.full(
                 (expanded_size, max_pages), -777, dtype=torch.int32, device=device
             )
@@ -334,10 +254,10 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
                 "paged_mqa_ctx_lens_2d": paged_mqa_ctx_lens_2d,
             }
 
-        out_p25 = _run_mode("0")
-        out_27c = _run_mode("1")
+        out_ref = _run_mode("0")
+        out_fused = _run_mode("1")
 
-        # 1. Exact Patch 27C vs Patch 25 equality across EVERY tensor (including untouched sentinels)
+        # 1. Exact fused vs reference equality across EVERY tensor (including untouched sentinels)
         for key in (
             "cache_seqlens",
             "cu_seqlens_k",
@@ -347,14 +267,14 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
             "real_page_table",
             "paged_mqa_ctx_lens_2d",
         ):
-            assert torch.equal(out_27c[key], out_p25[key]), (
-                f"Patch 27C mismatch vs Patch 25 on {key} (max_seqlen_k={max_seqlen_k})"
+            assert torch.equal(out_fused[key], out_ref[key]), (
+                f"Fused metadata mismatch vs reference on {key} (max_seqlen_k={max_seqlen_k})"
             )
 
         # 2. Exact PyTorch ground-truth check per request & per draft_pos=0..4
         # Explicitly verify 64-token page-boundary crossing (seq_len=63, 131071, etc.)
-        rpt_cpu = out_27c["real_page_table"].cpu()
-        exp_cpu = out_27c["seqlens_expanded"].cpu()
+        rpt_cpu = out_fused["real_page_table"].cpu()
+        exp_cpu = out_fused["seqlens_expanded"].cpu()
         req_idx_cpu = req_pool_indices.cpu()
         ref_pages_cpu = page_ids_base.cpu()
         for r, s_len in enumerate(het_lengths):
@@ -384,16 +304,16 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
         return
 
     # Latency benchmark at 1M capacity (max_seqlen_k=1_048_585)
-    print("\n  --- metadata.py Latency Benchmark (max_seqlen_k=1,048,585, next_n=5) ---")
+    print(
+        "\n  --- metadata.py Latency Benchmark (max_seqlen_k=1,048,585, next_n=5) ---"
+    )
     max_seqlen_k = 1_048_585
     max_pages = math.ceil(max_seqlen_k / real_page_size)
     max_bs = 256
     req_to_token = torch.zeros((max_bs, max_seqlen_k), dtype=torch.int32, device=device)
     for kv_live in (131_072, 1_048_500):
         print(f"  kv_len={kv_live}:")
-        print(
-            f"    {'bs':>4s} | {'base_us':>8s} | {'opt_us':>8s} | {'speedup':>7s}"
-        )
+        print(f"    {'bs':>4s} | {'base_us':>8s} | {'opt_us':>8s} | {'speedup':>7s}")
         for bs_b in (16, 32, 64, 128, 256):
             exp_b = bs_b * next_n
             seq_lens_b = torch.full((bs_b,), kv_live, dtype=torch.int32, device=device)
@@ -447,13 +367,13 @@ def _run_and_bench_verify_page_grid_opt(iters: int = 100, run_bench: bool = True
 
 
 # ---------------------------------------------------------------------------
-# (b) Patch 27A + 27B-2: Full 1M Indexer Pipeline Exactness & Benchmark
+# (b) Full 1M Indexer Pipeline Exactness & Benchmark
 # ---------------------------------------------------------------------------
 def _verify_topk_exact(
-    logits: "torch.Tensor",
-    logical_topk: "torch.Tensor",
-    physical_topk: "torch.Tensor",
-    block_table: "torch.Tensor",
+    logits: torch.Tensor,
+    logical_topk: torch.Tensor,
+    physical_topk: torch.Tensor,
+    block_table: torch.Tensor,
     kv_len: int,
     page_size: int = 64,
     topk: int = 2048,
@@ -472,7 +392,9 @@ def _verify_topk_exact(
     ref_phys = torch.where(valid, ref_pages * page_size + (safe % page_size), -1).to(
         torch.int32
     )
-    assert torch.equal(physical_topk, ref_phys), "map_logical_topk_to_physical mismatch!"
+    assert torch.equal(physical_topk, ref_phys), (
+        "map_logical_topk_to_physical mismatch!"
+    )
 
     # 2. Top-2048 exactness against PyTorch ground truth per row
     ref_vals, ref_idx = torch.topk(
@@ -494,7 +416,9 @@ def _verify_topk_exact(
         )
         # Strict above-cutoff set membership check
         cutoff = ref_vals[r, -1]
-        strictly_above = torch.nonzero(logits[r, :kv_len].float() > cutoff, as_tuple=False).squeeze(-1)
+        strictly_above = torch.nonzero(
+            logits[r, :kv_len].float() > cutoff, as_tuple=False
+        ).squeeze(-1)
         if strictly_above.numel() > 0:
             sel_set = set(sel.cpu().tolist())
             above_set = set(strictly_above.cpu().tolist())
@@ -512,15 +436,14 @@ def _run_and_bench_indexer_1m(
 ) -> None:
     import deep_gemm
     import torch
+
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2_bf16
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.sail_topk_map import (
         map_logical_topk_to_physical_triton,
     )
 
-    print(
-        f"\n=== [Test B] Patch 27A + 27B-2 1M Indexer Pipeline (mode={mode}, kv_len={kv_len}) ==="
-    )
+    print(f"\n=== [Test B] 1M Indexer Pipeline (mode={mode}, kv_len={kv_len}) ===")
     device = torch.device("cuda")
     page_size = 64
     topk = 2048
@@ -535,40 +458,51 @@ def _run_and_bench_indexer_1m(
 
     if mode == "fp4":
         # MXFP4 paged K cache: [page_size*64 packed E2M1 | page_size*4 UE8M0 scales] per page
-        kv_flat = torch.empty((num_kv_pages, page_size * 68), dtype=torch.uint8, device=device)
+        kv_flat = torch.empty(
+            (num_kv_pages, page_size * 68), dtype=torch.uint8, device=device
+        )
         kv_flat[:, : page_size * 64].random_(0, 256)
         kv_flat[:, page_size * 64 :].random_(120, 124)
         kv_cache = kv_flat.view(num_kv_pages, page_size, 1, 68)
 
         q_packed_all = torch.randint(
-            0, 256, (max_rows, 1, num_heads, head_dim // 2), dtype=torch.uint8, device=device
+            0,
+            256,
+            (max_rows, 1, num_heads, head_dim // 2),
+            dtype=torch.uint8,
+            device=device,
         ).view(torch.int8)
         q_sf_bytes = torch.randint(
             120, 124, (max_rows, 1, num_heads, 4), dtype=torch.uint8, device=device
         )
         q_sf_all = q_sf_bytes.view(torch.int32).squeeze(-1).contiguous()
         weights_all = (
-            torch.randn((max_rows, num_heads), dtype=torch.bfloat16, device=device) * 0.25
+            torch.randn((max_rows, num_heads), dtype=torch.bfloat16, device=device)
+            * 0.25
             + 0.5
         )
     elif mode == "fp8":
         # FP8 K cache: (num_pages, 64, 1, 132) uint8 -> 128B FP8 + 4B fp32 scale
         kv_fp8_vals = (
-            torch.randn((num_kv_pages, page_size, 1, head_dim), dtype=torch.bfloat16, device=device)
+            torch.randn(
+                (num_kv_pages, page_size, 1, head_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
             .to(torch.float8_e4m3fn)
             .view(torch.uint8)
         )
-        kv_scales = (
-            torch.full((num_kv_pages, page_size, 1, 1), 0.125, dtype=torch.float32, device=device)
-            .view(torch.uint8)
-        )
+        kv_scales = torch.full(
+            (num_kv_pages, page_size, 1, 1), 0.125, dtype=torch.float32, device=device
+        ).view(torch.uint8)
         kv_cache = torch.cat([kv_fp8_vals, kv_scales], dim=-1).contiguous()
-        q_fp8_all = (
-            torch.randn((max_rows, 1, num_heads, head_dim), dtype=torch.bfloat16, device=device)
-            .to(torch.float8_e4m3fn)
-        )
+        q_fp8_all = torch.randn(
+            (max_rows, 1, num_heads, head_dim), dtype=torch.bfloat16, device=device
+        ).to(torch.float8_e4m3fn)
         weights_all = (
-            torch.randn((max_rows, num_heads), dtype=torch.float32, device=device) * 0.25 + 0.5
+            torch.randn((max_rows, num_heads), dtype=torch.float32, device=device)
+            * 0.25
+            + 0.5
         )
     else:
         raise ValueError(f"Unsupported mode: {mode}")
@@ -576,8 +510,12 @@ def _run_and_bench_indexer_1m(
     max_width_total = 1_048_704 + max(pads)
     max_pages_total = math.ceil(max_width_total / page_size)
     # Build physical page table: valid pages 0..live_pages-1 map to distinct pages
-    base_perm = torch.randperm(num_kv_pages, dtype=torch.int32, device=device)[:live_pages]
-    block_table_full = torch.zeros((max_rows, max_pages_total), dtype=torch.int32, device=device)
+    base_perm = torch.randperm(num_kv_pages, dtype=torch.int32, device=device)[
+        :live_pages
+    ]
+    block_table_full = torch.zeros(
+        (max_rows, max_pages_total), dtype=torch.int32, device=device
+    )
     for r in range(max_rows):
         shift = (r * 13) % live_pages
         block_table_full[r, :live_pages] = torch.roll(base_perm, shifts=shift)
@@ -625,7 +563,9 @@ def _run_and_bench_indexer_1m(
                 logits_dtype=torch.bfloat16,
             )
         torch.cuda.synchronize()
-        print("  [PROBE] deep_gemm accepts mqa_max_seq_len > block_table.shape[1]*64: YES")
+        print(
+            "  [PROBE] deep_gemm accepts mqa_max_seq_len > block_table.shape[1]*64: YES"
+        )
     except Exception as e:
         unpadded_bt_supported = False
         print(
@@ -633,154 +573,151 @@ def _run_and_bench_indexer_1m(
             f"({type(e).__name__}: {e}); benchmarking with padded block_table view!"
         )
 
-    # Ensure SGLANG_SAIL_DSA_SPLIT_TOPK_BF16 is active in envs during Patch 27A runs
-    orig_split_bf16 = os.environ.get("SGLANG_SAIL_DSA_SPLIT_TOPK_BF16")
-    os.environ["SGLANG_SAIL_DSA_SPLIT_TOPK_BF16"] = "1"
-    try:
-        split_env_on = bool(envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get())
-    except Exception:
-        split_env_on = True
-    if not split_env_on:
-        print(
-            "  [WARNING] envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16 is False! "
-            "Launch with SGLANG_SAIL_DSA_SPLIT_TOPK_BF16=1 to exercise Patch 27A."
-        )
+    # Ensure SGLANG_SAIL_DSA_SPLIT_TOPK_BF16 is active cleanly via context manager
+    with temp_env(SGLANG_SAIL_DSA_SPLIT_TOPK_BF16="1"):
+        assert bool(envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get())
 
-    # Configurations: (label, base_width, pad, enable_27a)
-    configs: List[Tuple[str, int, int, bool]] = [
-        ("128K ref (w=135296)", 135_296, 0, False),
-        ("1M base (27A=0, pad=0)", 1_048_704, 0, False),
-        ("1M + 27A (pad=0)", 1_048_704, 0, True),
-    ]
-    for p in pads:
-        if p == 0:
-            continue
-        configs.append((f"1M + 27A + 27B2 (pad={p})", 1_048_704, p, True))
+        # Configurations: (label, base_width, pad, enable_split_1m)
+        configs: List[Tuple[str, int, int, bool]] = [
+            ("128K ref (w=135296)", 135_296, 0, False),
+            ("1M base (split1m=0, pad=0)", 1_048_704, 0, False),
+            ("1M + split1m (pad=0)", 1_048_704, 0, True),
+        ]
+        for p in pads:
+            if p == 0:
+                continue
+            configs.append((f"1M + split1m (pad={p})", 1_048_704, p, True))
 
-    for local_rows in local_rows_list:
-        print(f"\n  --- local_rows={local_rows} (kv_len={kv_len}, 24 layers) ---")
-        print(
-            f"  {'config':<28s} | {'stride':>8s} | {'mqa_ms':>7s} | {'topk_ms':>7s} | "
-            f"{'map_ms':>6s} | {'tot_1L':>7s} | {'tot_24L':>8s} | {'exact':>5s}"
-        )
-        lengths_1d = torch.full((local_rows,), kv_len, dtype=torch.int32, device=device)
-        ctx_2d = lengths_1d.view(local_rows, 1)
-        if mode == "fp4":
-            fp4_idx = torch.arange(local_rows, dtype=torch.int32, device=device)
-            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
-                ctx_2d,
-                page_size,
-                deep_gemm.get_num_sms(),
-                indices=fp4_idx,
-                metadata_extra=(1, num_heads, head_dim, torch.int8),
+        for local_rows in local_rows_list:
+            print(f"\n  --- local_rows={local_rows} (kv_len={kv_len}, 24 layers) ---")
+            print(
+                f"  {'config':<28s} | {'stride':>8s} | {'mqa_ms':>7s} | {'topk_ms':>7s} | "
+                f"{'map_ms':>6s} | {'tot_1L':>7s} | {'tot_24L':>8s} | {'exact':>5s}"
             )
-            q_in = (q_packed_all[:local_rows].contiguous(), q_sf_all[:local_rows].contiguous())
-            w_in = weights_all[:local_rows].contiguous()
-        else:
-            fp4_idx = None
-            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
-                ctx_2d,
-                page_size,
-                deep_gemm.get_num_sms(),
-                metadata_extra=(1, num_heads, head_dim, torch.float8_e4m3fn),
+            lengths_1d = torch.full(
+                (local_rows,), kv_len, dtype=torch.int32, device=device
             )
-            q_in = q_fp8_all[:local_rows].contiguous()
-            w_in = weights_all[:local_rows].contiguous()
-
-        ref_logits_valid: Optional["torch.Tensor"] = None
-
-        for label, base_w, pad, enable_27a in configs:
-            mqa_w = base_w + pad
-            bt_pages = (
-                math.ceil(base_w / page_size)
-                if unpadded_bt_supported
-                else math.ceil(mqa_w / page_size)
-            )
-            bt = block_table_full[:local_rows, :bt_pages].contiguous()
-            out_logical = torch.empty((local_rows, topk), dtype=torch.int32, device=device)
-
-            def _run_mqa():
-                if mode == "fp4":
-                    lg = deep_gemm.fp8_fp4_paged_mqa_logits(
-                        q_in,
-                        kv_cache,
-                        w_in,
-                        ctx_2d,
-                        bt,
-                        schedule_meta,
-                        mqa_w,
-                        indices=fp4_idx,
-                    )
-                else:
-                    lg = deep_gemm.fp8_paged_mqa_logits(
-                        q_in,
-                        kv_cache,
-                        w_in,
-                        ctx_2d,
-                        bt,
-                        schedule_meta,
-                        mqa_w,
-                        clean_logits=False,
-                        logits_dtype=torch.bfloat16,
-                    )
-                if lg.shape[1] > base_w:
-                    lg = lg[:, :base_w]
-                return lg
-
-            with temp_env(SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M="1" if enable_27a else "0"):
-                logits = _run_mqa()
-                topk_transform_paged_v2_bf16(logits, lengths_1d, None, out_logical, page_size)
-                phys = map_logical_topk_to_physical_triton(
-                    out_logical, bt[:, : math.ceil(base_w / page_size)], page_size
+            ctx_2d = lengths_1d.view(local_rows, 1)
+            if mode == "fp4":
+                fp4_idx = torch.arange(local_rows, dtype=torch.int32, device=device)
+                schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+                    ctx_2d,
+                    page_size,
+                    deep_gemm.get_num_sms(),
+                    indices=fp4_idx,
+                    metadata_extra=(1, num_heads, head_dim, torch.int8),
                 )
-                torch.cuda.synchronize()
+                q_in = (
+                    q_packed_all[:local_rows].contiguous(),
+                    q_sf_all[:local_rows].contiguous(),
+                )
+                w_in = weights_all[:local_rows].contiguous()
+            else:
+                fp4_idx = None
+                schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+                    ctx_2d,
+                    page_size,
+                    deep_gemm.get_num_sms(),
+                    metadata_extra=(1, num_heads, head_dim, torch.float8_e4m3fn),
+                )
+                q_in = q_fp8_all[:local_rows].contiguous()
+                w_in = weights_all[:local_rows].contiguous()
 
-                # Exactness checks
-                if ref_logits_valid is None:
-                    ref_logits_valid = logits[:, :kv_len].clone()
-                else:
-                    assert torch.equal(logits[:, :kv_len], ref_logits_valid), (
-                        f"Logits differ from 128K ref for {label}!"
-                    )
-                _verify_topk_exact(
-                    logits,
-                    out_logical,
-                    phys,
-                    bt[:, : math.ceil(base_w / page_size)],
-                    kv_len=kv_len,
-                    page_size=page_size,
-                    topk=topk,
+            ref_logits_valid: Optional[torch.Tensor] = None
+
+            for label, base_w, pad, enable_split_1m in configs:
+                mqa_w = base_w + pad
+                bt_pages = (
+                    math.ceil(base_w / page_size)
+                    if unpadded_bt_supported
+                    else math.ceil(mqa_w / page_size)
+                )
+                bt = block_table_full[:local_rows, :bt_pages].contiguous()
+                out_logical = torch.empty(
+                    (local_rows, topk), dtype=torch.int32, device=device
                 )
 
-                # Timing (individual stages + full 24-layer projection)
-                mqa_ms = _bench_cuda_ms(_run_mqa, warmup=5, iters=iters)
-                topk_ms = _bench_cuda_ms(
-                    lambda: topk_transform_paged_v2_bf16(
+                def _run_mqa():
+                    if mode == "fp4":
+                        lg = deep_gemm.fp8_fp4_paged_mqa_logits(
+                            q_in,
+                            kv_cache,
+                            w_in,
+                            ctx_2d,
+                            bt,
+                            schedule_meta,
+                            mqa_w,
+                            indices=fp4_idx,
+                        )
+                    else:
+                        lg = deep_gemm.fp8_paged_mqa_logits(
+                            q_in,
+                            kv_cache,
+                            w_in,
+                            ctx_2d,
+                            bt,
+                            schedule_meta,
+                            mqa_w,
+                            clean_logits=False,
+                            logits_dtype=torch.bfloat16,
+                        )
+                    if lg.shape[1] > base_w:
+                        lg = lg[:, :base_w]
+                    return lg
+
+                with temp_env(
+                    SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M="1" if enable_split_1m else "0"
+                ):
+                    logits = _run_mqa()
+                    topk_transform_paged_v2_bf16(
                         logits, lengths_1d, None, out_logical, page_size
-                    ),
-                    warmup=5,
-                    iters=iters,
-                )
-                bt_map = bt[:, : math.ceil(base_w / page_size)]
-                map_ms = _bench_cuda_ms(
-                    lambda: map_logical_topk_to_physical_triton(
-                        out_logical, bt_map, page_size
-                    ),
-                    warmup=5,
-                    iters=iters,
-                )
-                tot_1l = mqa_ms + topk_ms + map_ms
-                tot_24l = tot_1l * num_layers
-                print(
-                    f"  {label:<28s} | {logits.stride(0):8d} | {mqa_ms:7.3f} | "
-                    f"{topk_ms:7.3f} | {map_ms:6.3f} | {tot_1l:7.3f} | "
-                    f"{tot_24l:7.2f}ms |  PASS"
-                )
+                    )
+                    phys = map_logical_topk_to_physical_triton(
+                        out_logical, bt[:, : math.ceil(base_w / page_size)], page_size
+                    )
+                    torch.cuda.synchronize()
 
-    if orig_split_bf16 is None:
-        os.environ.pop("SGLANG_SAIL_DSA_SPLIT_TOPK_BF16", None)
-    else:
-        os.environ["SGLANG_SAIL_DSA_SPLIT_TOPK_BF16"] = orig_split_bf16
+                    # Exactness checks
+                    if ref_logits_valid is None:
+                        ref_logits_valid = logits[:, :kv_len].clone()
+                    else:
+                        assert torch.equal(logits[:, :kv_len], ref_logits_valid), (
+                            f"Logits differ from 128K ref for {label}!"
+                        )
+                    _verify_topk_exact(
+                        logits,
+                        out_logical,
+                        phys,
+                        bt[:, : math.ceil(base_w / page_size)],
+                        kv_len=kv_len,
+                        page_size=page_size,
+                        topk=topk,
+                    )
+
+                    # Timing (individual stages + full 24-layer projection)
+                    mqa_ms = _bench_cuda_ms(_run_mqa, warmup=5, iters=iters)
+                    topk_ms = _bench_cuda_ms(
+                        lambda: topk_transform_paged_v2_bf16(
+                            logits, lengths_1d, None, out_logical, page_size
+                        ),
+                        warmup=5,
+                        iters=iters,
+                    )
+                    bt_map = bt[:, : math.ceil(base_w / page_size)]
+                    map_ms = _bench_cuda_ms(
+                        lambda: map_logical_topk_to_physical_triton(
+                            out_logical, bt_map, page_size
+                        ),
+                        warmup=5,
+                        iters=iters,
+                    )
+                    tot_1l = mqa_ms + topk_ms + map_ms
+                    tot_24l = tot_1l * num_layers
+                    print(
+                        f"  {label:<28s} | {logits.stride(0):8d} | {mqa_ms:7.3f} | "
+                        f"{topk_ms:7.3f} | {map_ms:6.3f} | {tot_1l:7.3f} | "
+                        f"{tot_24l:7.2f}ms |  PASS"
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -789,11 +726,14 @@ def _run_and_bench_indexer_1m(
 def bench_o_proj_sm_cap_delta(iters: int = 50) -> None:
     import deep_gemm
     import torch
+
     from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
         configure_deep_gemm_num_sms,
     )
 
-    print("\n=== [Test C-GPU] o_proj (N=7168, K=1536) full-SM vs capped-SM Probe (92 layers) ===")
+    print(
+        "\n=== [Test C-GPU] o_proj (N=7168, K=1536) full-SM vs capped-SM Probe (92 layers) ==="
+    )
     device = torch.device("cuda")
     phys_sms = torch.cuda.get_device_properties(device).multi_processor_count
     cap_sms = max(1, phys_sms - 2)
@@ -812,7 +752,9 @@ def bench_o_proj_sm_cap_delta(iters: int = 50) -> None:
     chosen_scale = None
     for name, w_s_shape, x_s_fn in scale_configs:
         try:
-            x_t = torch.randn((80, k), dtype=torch.bfloat16, device=device).to(torch.float8_e4m3fn)
+            x_t = torch.randn((80, k), dtype=torch.bfloat16, device=device).to(
+                torch.float8_e4m3fn
+            )
             out_t = torch.empty((80, n), dtype=torch.bfloat16, device=device)
             gemm_fn(
                 (x_t, torch.full(x_s_fn(80), 0.1, dtype=torch.float32, device=device)),
@@ -825,7 +767,9 @@ def bench_o_proj_sm_cap_delta(iters: int = 50) -> None:
         except Exception:
             continue
     if chosen_scale is None:
-        print("  [skip] deep_gemm.fp8_gemm_nt signature incompatible on single-GPU probe")
+        print(
+            "  [skip] deep_gemm.fp8_gemm_nt signature incompatible on single-GPU probe"
+        )
         return
 
     scale_name, w_s_shape, x_s_fn = chosen_scale
@@ -836,7 +780,9 @@ def bench_o_proj_sm_cap_delta(iters: int = 50) -> None:
         f"{'delta_92L_ms':>12s} | {'27E_mode(EPLB)':>15s}"
     )
     for m in (80, 160, 320, 640, 960, 1280):
-        x = torch.randn((m, k), dtype=torch.bfloat16, device=device).to(torch.float8_e4m3fn)
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=device).to(
+            torch.float8_e4m3fn
+        )
         x_s = torch.full(x_s_fn(m), 0.1, dtype=torch.float32, device=device)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
         try:
@@ -859,19 +805,28 @@ def bench_o_proj_sm_cap_delta(iters: int = 50) -> None:
             break
 
 
-def test_verify_page_grid_opt() -> None:
+def _has_sm89_sail() -> bool:
     import torch
 
-    if not torch.cuda.is_available():
-        return
+    from sglang.srt.utils import get_device_sm
+    from sglang.srt.utils.device import is_sail
+
+    return bool(torch.cuda.is_available() and is_sail() and get_device_sm() >= 89)
+
+
+def test_verify_page_grid_opt() -> None:
+    if not _has_sm89_sail():
+        import pytest
+
+        pytest.skip("SM89+ SAIL PPU required")
     _run_and_bench_verify_page_grid_opt(iters=5, run_bench=False)
 
 
 def test_indexer_1m_split_topk() -> None:
-    import torch
+    if not _has_sm89_sail():
+        import pytest
 
-    if not torch.cuda.is_available():
-        return
+        pytest.skip("SM89+ SAIL PPU required")
     _run_and_bench_indexer_1m(
         local_rows_list=(10,),
         kv_len=131_072,
@@ -899,17 +854,17 @@ def main() -> None:
     parser.add_argument("--skip-verify", action="store_true")
     parser.add_argument("--skip-indexer", action="store_true")
     parser.add_argument("--skip-gemm", action="store_true")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
 
     test_gating_logic()
     if args.cpu_only:
         print("\nAll CPU-only gating tests PASSED.")
         return
 
-    import torch
-
-    if not torch.cuda.is_available():
-        print("\nNo CUDA/PPU device visible; skipping silicon tests (use --cpu-only on CPU).")
+    if not _has_sm89_sail():
+        print(
+            "\nNo SM89+ SAIL PPU visible; skipping silicon tests (use --cpu-only on CPU)."
+        )
         return
 
     if not args.skip_verify:
@@ -925,4 +880,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if any(
+        a.startswith(("--cpu-only", "--mode", "--kv-len", "--iters", "--skip-"))
+        for a in sys.argv[1:]
+    ):
+        main()
+    else:
+        import pytest
+
+        sys.exit(pytest.main([__file__]))

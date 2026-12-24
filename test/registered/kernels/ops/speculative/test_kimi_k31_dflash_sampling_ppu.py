@@ -1,8 +1,6 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive Standalone Silicon Verification & Latency Microbenchmark
-for Patch 28: Zero-Sync, 100% Mathematically Exact, Dedicated Tiny CUDA Graph
-TP8 Certified Top-64 Stochastic Sampler.
+"""Standalone Silicon Verification & Latency Microbenchmark for Zero-Sync
+Dedicated Tiny CUDA Graph TP8 Certified Top-64 Stochastic Sampler.
 
 Runnable on PPU or NVIDIA CUDA under single-GPU or TP8:
     python3 test/registered/kernels/ops/speculative/test_kimi_k31_dflash_sampling_ppu.py
@@ -23,7 +21,6 @@ from typing import Optional, Tuple
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
     DFlashTier2GraphRunner,
@@ -31,6 +28,7 @@ from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
     can_use_tier2_certified_sampling,
     tp_certified_topk_selector_accept_nosync,
 )
+from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -246,12 +244,8 @@ def reference_spec_commit(
             tok = int(candidates[b, step].item())
             match_mask = candidate_ids[b, s] == tok
             has_bad = bool((match_mask & bad_q[b, s]).any().item())
-            q_val = (
-                float(draft_probs[b, s, tok].item()) if 0 <= tok < vocab else 0.0
-            )
-            p_val = (
-                float(target_probs[b, s, tok].item()) if 0 <= tok < vocab else 0.0
-            )
+            q_val = float(draft_probs[b, s, tok].item()) if 0 <= tok < vocab else 0.0
+            p_val = float(target_probs[b, s, tok].item()) if 0 <= tok < vocab else 0.0
             u = float(uniform_samples[b, s].item())
             if (not has_bad) and (0.0 < q_val <= 1.0) and (u * q_val < p_val):
                 n_acc += 1
@@ -329,9 +323,7 @@ def make_proposals(
     )
     q_rows = torch.softmax(logits_q, dim=-1).to(torch.float32)
     u_draft = torch.rand((bs, gamma, 1), generator=g, device=device)
-    picked = (
-        (u_draft >= torch.cumsum(q_rows, dim=-1)).sum(dim=-1).clamp_max(k_eff - 1)
-    )
+    picked = (u_draft >= torch.cumsum(q_rows, dim=-1)).sum(dim=-1).clamp_max(k_eff - 1)
     draft_toks = cand_ids.gather(-1, picked.unsqueeze(-1)).squeeze(-1)
     candidates = torch.empty((bs, block_size), dtype=torch.int64, device=device)
     candidates[:, 0] = torch.randint(0, vocab, (bs,), generator=g, device=device)
@@ -369,7 +361,9 @@ def check_hist_zero(ws: Tier2NoSyncWorkspace, label: str) -> None:
 def _run_a_peaked_zero_fallback(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [a] Peaked Distributions (0% Fallback, BF16 & FP16, k=3..6) ===")
+    rank0_print(
+        rank, "\n=== [a] Peaked Distributions (0% Fallback, BF16 & FP16, k=3..6) ==="
+    )
     ws = Tier2NoSyncWorkspace()
     for dtype in (torch.bfloat16, torch.float16):
         for vocab in (163840, 151936):
@@ -434,12 +428,17 @@ def _run_a_peaked_zero_fallback(
                 assert fb_cnt == 0, (
                     f"Expected 0 fallback on peaked {dtype} V={vocab} k={block_size}, got {fb_cnt}"
                 )
-                check_exact_outputs(got, ref, f"peaked/{dtype}/V={vocab}/k={block_size}")
+                check_exact_outputs(
+                    got, ref, f"peaked/{dtype}/V={vocab}/k={block_size}"
+                )
                 check_hist_zero(ws, f"peaked/{dtype}/V={vocab}/k={block_size}")
                 assert_bitwise_equal_across_ranks(
                     got, group, world_size, f"peaked/{dtype}/V={vocab}/k={block_size}"
                 )
-    rank0_print(rank, "  [PASS] (a) Peaked BF16 & FP16 (V=163840 & 151936, k=3..6): 0% fallback, 100% exact & rank-identical!")
+    rank0_print(
+        rank,
+        "  [PASS] (a) Peaked BF16 & FP16 (V=163840 & 151936, k=3..6): 0% fallback, 100% exact & rank-identical!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +447,10 @@ def _run_a_peaked_zero_fallback(
 def _run_b_flat_100pct_fallback(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [b] Flat / Uniform Distributions (100% Forced Fallback, BF16 & FP16) ===")
+    rank0_print(
+        rank,
+        "\n=== [b] Flat / Uniform Distributions (100% Forced Fallback, BF16 & FP16) ===",
+    )
     ws = Tier2NoSyncWorkspace()
     for dtype in (torch.bfloat16, torch.float16):
         for vocab in (163840, 151936):
@@ -512,7 +514,10 @@ def _run_b_flat_100pct_fallback(
             assert_bitwise_equal_across_ranks(
                 got, group, world_size, f"flat/{dtype}/V={vocab}"
             )
-    rank0_print(rank, "  [PASS] (b) Flat/Uniform BF16 & FP16: 100% fallback, exact match vs FP64 ref, hist_prob==0!")
+    rank0_print(
+        rank,
+        "  [PASS] (b) Flat/Uniform BF16 & FP16: 100% fallback, exact match vs FP64 ref, hist_prob==0!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +526,9 @@ def _run_b_flat_100pct_fallback(
 def _run_c_exact_cutoff_ties(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [c] Exact BF16 & FP16 Logit Ties Right at top_p Cutoff ===")
+    rank0_print(
+        rank, "\n=== [c] Exact BF16 & FP16 Logit Ties Right at top_p Cutoff ==="
+    )
     ws = Tier2NoSyncWorkspace()
     vocab = 163840
     block_size = 5
@@ -590,8 +597,13 @@ def _run_c_exact_cutoff_ties(
         assert int(ws.fallback_mask[:bs].sum().item()) == bs
         check_exact_outputs(got, ref, f"cutoff_ties/{dtype}")
         check_hist_zero(ws, f"cutoff_ties/{dtype}")
-        assert_bitwise_equal_across_ranks(got, group, world_size, f"cutoff_ties/{dtype}")
-    rank0_print(rank, "  [PASS] (c) Exact BF16 & FP16 200-way cutoff ties across TP shards: 100% exact match!")
+        assert_bitwise_equal_across_ranks(
+            got, group, world_size, f"cutoff_ties/{dtype}"
+        )
+    rank0_print(
+        rank,
+        "  [PASS] (c) Exact BF16 & FP16 200-way cutoff ties across TP shards: 100% exact match!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -601,7 +613,10 @@ def _run_c_exact_cutoff_ties(
 def _run_d_mixed_batch_and_cpu_gate(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [d] Mixed Batch (T=0, top_p=0.95, top_p=1.0, top_k=16, flat) & CPU Gate ===")
+    rank0_print(
+        rank,
+        "\n=== [d] Mixed Batch (T=0, top_p=0.95, top_p=1.0, top_k=16, flat) & CPU Gate ===",
+    )
     ws = Tier2NoSyncWorkspace()
     vocab = 163840
     bs, block_size, k_q = 12, 5, 32
@@ -625,7 +640,20 @@ def _run_d_mixed_batch_and_cpu_gate(
     #   8,9: flat T=0.8, top_p=1.0, top_k=TOP_K_ALL (fallback top_p>=1.0!)
     #   10,11: flat T=1.0, top_p=0.95, top_k=TOP_K_ALL (fallback top_p<1.0!)
     temps = torch.tensor(
-        [[0.0], [0.0], [1.0], [0.6], [0.6], [0.7], [0.7], [0.6], [0.8], [0.8], [1.0], [1.0]],
+        [
+            [0.0],
+            [0.0],
+            [1.0],
+            [0.6],
+            [0.6],
+            [0.7],
+            [0.7],
+            [0.6],
+            [0.8],
+            [0.8],
+            [1.0],
+            [1.0],
+        ],
         dtype=torch.float32,
         device=device,
     )
@@ -635,7 +663,20 @@ def _run_d_mixed_batch_and_cpu_gate(
         device=device,
     )
     top_ks = torch.tensor(
-        [TOP_K_ALL, TOP_K_ALL, 1, TOP_K_ALL, -1, 16, 16, 64, TOP_K_ALL, -1, TOP_K_ALL, TOP_K_ALL],
+        [
+            TOP_K_ALL,
+            TOP_K_ALL,
+            1,
+            TOP_K_ALL,
+            -1,
+            16,
+            16,
+            64,
+            TOP_K_ALL,
+            -1,
+            TOP_K_ALL,
+            TOP_K_ALL,
+        ],
         dtype=torch.int32,
         device=device,
     )
@@ -658,60 +699,74 @@ def _run_d_mixed_batch_and_cpu_gate(
     u_acc = torch.rand((bs, gamma), generator=g, device=device)
     u_fin = torch.rand((bs,), generator=g, device=device)
 
-    # Check CPU-only top_k gate (must be 0 CUDA syncs!).
+    # Check CPU-only top_k gate (must be 0 CUDA syncs!) without leaking os.environ.
+    saved_env = {
+        k: os.environ.get(k)
+        for k in (
+            "SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK",
+            "SGLANG_SAIL_DFLASH_SAMP_TIER2_NOSYNC",
+        )
+    }
     os.environ["SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK"] = "1"
     os.environ["SGLANG_SAIL_DFLASH_SAMP_TIER2_NOSYNC"] = "1"
-    fake_lm_head = SimpleNamespace(
-        org_vocab_size=vocab,
-        shard_indices=SimpleNamespace(
-            num_added_elements=0,
-            num_org_elements=valid_cols,
-            org_vocab_start_index=vocab_start,
-        ),
-    )
-    reqs_ok = [
-        SimpleNamespace(sampling_params=SimpleNamespace(top_k=int(k)))
-        for k in [TOP_K_ALL, -1, 1, 16, 64, vocab, 0]
-    ]
-    reqs_bad = [
-        SimpleNamespace(sampling_params=SimpleNamespace(top_k=int(k)))
-        for k in [TOP_K_ALL, 16, 100]  # 64 < 100 < vocab -> must reject!
-    ]
-    torch.cuda.synchronize(device)
-    torch.cuda.set_sync_debug_mode("error")
     try:
-        assert can_use_tier2_certified_sampling(
-            local_logits=local_logits,
-            candidates=cands,
-            candidate_ids=cids,
-            q_rows=q_rows,
-            sampling_info=s_info,
-            lm_head=fake_lm_head,
-            tp_size=world_size,
-            return_logprob=False,
-            has_grammar=False,
-            has_beam_tail=False,
-            simulate_real_draft_token=False,
-            reqs=reqs_ok,
-            nosync=True,
+        fake_lm_head = SimpleNamespace(
+            org_vocab_size=vocab,
+            shard_indices=SimpleNamespace(
+                num_added_elements=0,
+                num_org_elements=valid_cols,
+                org_vocab_start_index=vocab_start,
+            ),
         )
-        assert not can_use_tier2_certified_sampling(
-            local_logits=local_logits,
-            candidates=cands,
-            candidate_ids=cids,
-            q_rows=q_rows,
-            sampling_info=s_info,
-            lm_head=fake_lm_head,
-            tp_size=world_size,
-            return_logprob=False,
-            has_grammar=False,
-            has_beam_tail=False,
-            simulate_real_draft_token=False,
-            reqs=reqs_bad,
-            nosync=True,
-        )
+        reqs_ok = [
+            SimpleNamespace(sampling_params=SimpleNamespace(top_k=int(k)))
+            for k in [TOP_K_ALL, -1, 1, 16, 64, vocab, 0]
+        ]
+        reqs_bad = [
+            SimpleNamespace(sampling_params=SimpleNamespace(top_k=int(k)))
+            for k in [TOP_K_ALL, 16, 100]  # 64 < 100 < vocab -> must reject!
+        ]
+        torch.cuda.synchronize(device)
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            assert can_use_tier2_certified_sampling(
+                local_logits=local_logits,
+                candidates=cands,
+                candidate_ids=cids,
+                q_rows=q_rows,
+                sampling_info=s_info,
+                lm_head=fake_lm_head,
+                tp_size=world_size,
+                return_logprob=False,
+                has_grammar=False,
+                has_beam_tail=False,
+                simulate_real_draft_token=False,
+                reqs=reqs_ok,
+                nosync=True,
+            )
+            assert not can_use_tier2_certified_sampling(
+                local_logits=local_logits,
+                candidates=cands,
+                candidate_ids=cids,
+                q_rows=q_rows,
+                sampling_info=s_info,
+                lm_head=fake_lm_head,
+                tp_size=world_size,
+                return_logprob=False,
+                has_grammar=False,
+                has_beam_tail=False,
+                simulate_real_draft_token=False,
+                reqs=reqs_bad,
+                nosync=True,
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
 
     got = tp_certified_topk_selector_accept_nosync(
         local_logits=local_logits,
@@ -745,7 +800,10 @@ def _run_d_mixed_batch_and_cpu_gate(
     check_exact_outputs(got, ref, "mixed_batch")
     check_hist_zero(ws, "mixed_batch")
     assert_bitwise_equal_across_ranks(got, group, world_size, "mixed_batch")
-    rank0_print(rank, "  [PASS] (d) Mixed batch (T=0, top_k=1, top_k=16/64, top_p=0.95/1.0, flat) + CPU gate: 100% exact!")
+    rank0_print(
+        rank,
+        "  [PASS] (d) Mixed batch (T=0, top_k=1, top_k=16/64, top_p=0.95/1.0, flat) + CPU gate: 100% exact!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -755,7 +813,10 @@ def _run_d_mixed_batch_and_cpu_gate(
 def _run_efg_pathological_edge_cases(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [e,f,g] Duplicate candidate_ids, Degenerate norm_sum==0, -0.0 & NaN Logits ===")
+    rank0_print(
+        rank,
+        "\n=== [e,f,g] Duplicate candidate_ids, Degenerate norm_sum==0, -0.0 & NaN Logits ===",
+    )
     ws = Tier2NoSyncWorkspace()
     vocab = 16384
     block_size = 5
@@ -774,7 +835,9 @@ def _run_efg_pathological_edge_cases(
         top_ps = torch.full((bs,), 0.95, dtype=torch.float32, device=device)
         top_ks = torch.full((bs,), TOP_K_ALL, dtype=torch.int32, device=device)
         u_acc = torch.full((bs, gamma), 0.5, dtype=torch.float32, device=device)
-        u_fin = torch.tensor([0.37, 0.61, 0.73, 0.42, 0.85, 0.15], dtype=torch.float32, device=device)
+        u_fin = torch.tensor(
+            [0.37, 0.61, 0.73, 0.42, 0.85, 0.15], dtype=torch.float32, device=device
+        )
         prefix_lens = torch.arange(10, 10 + bs, dtype=torch.int64, device=device)
 
         # Seq 0 (e - certified): duplicate candidate_ids + invalid q (NaN / negative) on certified row.
@@ -782,7 +845,9 @@ def _run_efg_pathological_edge_cases(
             full_logits[0 * block_size + s, 300] = 5.0
             full_logits[0 * block_size + s, vocab - 100] = 5.0
         cids[0, 0, 0] = 300
-        cids[0, 0, 1] = 300  # duplicate: 0.25 + 0.25 = 0.5 == p(300) -> residual(300) == 0!
+        cids[0, 0, 1] = (
+            300  # duplicate: 0.25 + 0.25 = 0.5 == p(300) -> residual(300) == 0!
+        )
         cids[0, 0, 2] = 9999
         cids[0, 0, 3] = vocab - 100
         q_rows[0, 0, 0] = 0.25
@@ -828,12 +893,20 @@ def _run_efg_pathological_edge_cases(
         # Half of 100 cutoff tokens have raw bits 0x8000 (-0.0), half have 0x0000 (+0.0);
         # plus 64 NaN logits (both positive & negative NaN bit patterns) scattered across ALL ranks!
         ids_zero = torch.linspace(200, vocab - 200, 100, device=device).long()
-        neg_zero_val = torch.tensor([0x8000], dtype=torch.uint16, device=device).view(dtype)[0]
-        pos_zero_val = torch.tensor([0x0000], dtype=torch.uint16, device=device).view(dtype)[0]
+        neg_zero_val = torch.tensor([0x8000], dtype=torch.uint16, device=device).view(
+            dtype
+        )[0]
+        pos_zero_val = torch.tensor([0x0000], dtype=torch.uint16, device=device).view(
+            dtype
+        )[0]
         nan_bits_pos = 0x7FC0 if dtype == torch.bfloat16 else 0x7C01
         nan_bits_neg = 0xFFC0 if dtype == torch.bfloat16 else 0xFC01
-        nan_pos = torch.tensor([nan_bits_pos], dtype=torch.uint16, device=device).view(dtype)[0]
-        nan_neg = torch.tensor([nan_bits_neg], dtype=torch.uint16, device=device).view(dtype)[0]
+        nan_pos = torch.tensor([nan_bits_pos], dtype=torch.uint16, device=device).view(
+            dtype
+        )[0]
+        nan_neg = torch.tensor([nan_bits_neg], dtype=torch.uint16, device=device).view(
+            dtype
+        )[0]
         ids_nan_pos = torch.linspace(50, vocab - 50, 32, device=device).long()
         ids_nan_neg = torch.linspace(75, vocab - 75, 32, device=device).long()
         for s in range(block_size):
@@ -843,7 +916,9 @@ def _run_efg_pathological_edge_cases(
             full_logits[4 * block_size + s, ids_nan_neg] = nan_neg
         cids[4, 0, 0] = 1
         q_rows[4, 0, 0] = 1.0
-        cands[4, 1] = 1  # rejected -> samples cleanly over the 100 +-0.0 tokens, NEVER NaN!
+        cands[4, 1] = (
+            1  # rejected -> samples cleanly over the 100 +-0.0 tokens, NEVER NaN!
+        )
 
         # Seq 5 (g - all-NaN greedy row T=0.0): must certify safely with token 0, never crash/fallback!
         full_logits[5 * block_size : 6 * block_size, :] = nan_pos
@@ -895,7 +970,10 @@ def _run_efg_pathological_edge_cases(
         assert int(got[2][5].item()) == 0
         check_hist_zero(ws, f"edge_cases/{dtype}")
         assert_bitwise_equal_across_ranks(got, group, world_size, f"edge_cases/{dtype}")
-    rank0_print(rank, "  [PASS] (e,f,g) Dup cids, norm_sum==0 (cert & fallback), -0.0 & NaN logits (BF16 & FP16): 100% exact!")
+    rank0_print(
+        rank,
+        "  [PASS] (e,f,g) Dup cids, norm_sum==0 (cert & fallback), -0.0 & NaN logits (BF16 & FP16): 100% exact!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +983,10 @@ def _run_efg_pathological_edge_cases(
 def _run_hi_graph_runner_padded_and_zero_sync(
     rank: int, world_size: int, group: Optional[dist.ProcessGroup], device: torch.device
 ) -> None:
-    rank0_print(rank, "\n=== [h,i] DFlashTier2GraphRunner: Padded BS (19->24) & ZERO CUDA Sync Proof ===")
+    rank0_print(
+        rank,
+        "\n=== [h,i] DFlashTier2GraphRunner: Padded BS (19->24) & ZERO CUDA Sync Proof ===",
+    )
     vocab = 163840
     block_size = 5
     gamma = block_size - 1
@@ -931,7 +1012,9 @@ def _run_hi_graph_runner_padded_and_zero_sync(
     runner_det.capture()
 
     # First dirty slots [19..23] with flat uncertified logits & NaNs via a bs=24 replay!
-    full_24 = make_peaked_logits(24 * block_size, vocab, device, torch.bfloat16, seed=901)
+    full_24 = make_peaked_logits(
+        24 * block_size, vocab, device, torch.bfloat16, seed=901
+    )
     full_24[19 * block_size :] = float("nan")
     local_24, _, _ = shard_logits(full_24, rank, world_size)
     s_info_24 = SimpleNamespace(
@@ -955,7 +1038,9 @@ def _run_hi_graph_runner_padded_and_zero_sync(
 
     # Now run bs=19 (replays cap_bs=24!) with mixed peaked (0..13) + flat fallback (14..18).
     bs = 19
-    full_19 = make_peaked_logits(bs * block_size, vocab, device, torch.bfloat16, seed=902)
+    full_19 = make_peaked_logits(
+        bs * block_size, vocab, device, torch.bfloat16, seed=902
+    )
     g = torch.Generator(device=device).manual_seed(903)
     full_19[14 * block_size :] = (
         torch.randn((5 * block_size, vocab), generator=g, device=device) * 0.1
@@ -1021,7 +1106,9 @@ def _run_hi_graph_runner_padded_and_zero_sync(
     )
     check_exact_outputs(got_19, ref_19, "graph_padded_19_in_24")
     check_hist_zero(runner_det.workspace, "graph_padded_19_in_24")
-    assert_bitwise_equal_across_ranks(got_19, group, world_size, "graph_padded_19_in_24")
+    assert_bitwise_equal_across_ranks(
+        got_19, group, world_size, "graph_padded_19_in_24"
+    )
 
     # 2. Production graph runner (draw_uniforms_in_graph=True): prove ZERO CUDA syncs
     #    across repeated replays, read back last_uniforms to verify 100% exactness vs FP64 ref,
@@ -1072,16 +1159,22 @@ def _run_hi_graph_runner_padded_and_zero_sync(
     )
     check_exact_outputs(got_prod, ref_prod, "graph_prod_in_graph_rng")
     check_hist_zero(runner_prod.workspace, "graph_prod_in_graph_rng")
-    assert_bitwise_equal_across_ranks(got_prod, group, world_size, "graph_prod_in_graph_rng")
+    assert_bitwise_equal_across_ranks(
+        got_prod, group, world_size, "graph_prod_in_graph_rng"
+    )
 
     # Verify bs > max_cap_bs (bs=36 > 32) falls back to eager zero-sync with ZERO CUDA syncs!
     bs_big = 36
-    full_36 = make_peaked_logits(bs_big * block_size, vocab, device, torch.bfloat16, seed=910)
+    full_36 = make_peaked_logits(
+        bs_big * block_size, vocab, device, torch.bfloat16, seed=910
+    )
     local_36, _, _ = shard_logits(full_36, rank, world_size)
     temps_36 = torch.full((bs_big, 1), 0.6, dtype=torch.float32, device=device)
     top_ps_36 = torch.full((bs_big,), 0.95, dtype=torch.float32, device=device)
     top_ks_36 = torch.full((bs_big,), TOP_K_ALL, dtype=torch.int32, device=device)
-    s_info_36 = SimpleNamespace(temperatures=temps_36, top_ps=top_ps_36, top_ks=top_ks_36)
+    s_info_36 = SimpleNamespace(
+        temperatures=temps_36, top_ps=top_ps_36, top_ks=top_ks_36
+    )
     ref_probs_36 = reference_top_p_renorm_exact_16bit(
         full_36.view(bs_big, block_size, vocab), temps_36.view(-1), top_ps_36, top_ks_36
     )
@@ -1125,7 +1218,10 @@ def _run_hi_graph_runner_padded_and_zero_sync(
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert_bitwise_equal_across_ranks(got_36, group, world_size, "eager_oversize_36")
-    rank0_print(rank, "  [PASS] (h,i) Padded BS (19->24), in-graph RNG, oversize eager fallback: ZERO CUDA syncs & 100% exact!")
+    rank0_print(
+        rank,
+        "  [PASS] (h,i) Padded BS (19->24), in-graph RNG, oversize eager fallback: ZERO CUDA syncs & 100% exact!",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1141,7 +1237,7 @@ def bench_latency(
 ) -> None:
     rank0_print(
         rank,
-        f"\n=== [j] Patch-28 Zero-Sync Tier-2 Latency Microbench (TP={world_size}, V=163840, k=5, iters={iters}) ===",
+        f"\n=== [j] Zero-Sync Tier-2 Latency Microbench (TP={world_size}, V=163840, k=5, iters={iters}) ===",
     )
     vocab = 163840
     block_size = 5
@@ -1166,7 +1262,10 @@ def bench_latency(
     t0 = time.perf_counter()
     runner.capture()
     cap_ms = (time.perf_counter() - t0) * 1e3
-    rank0_print(rank, f"  Captured {len(batches)} tiny Tier-2 graphs {batches} in {cap_ms:.1f} ms")
+    rank0_print(
+        rank,
+        f"  Captured {len(batches)} tiny Tier-2 graphs {batches} in {cap_ms:.1f} ms",
+    )
 
     ws_eager = Tier2NoSyncWorkspace()
     rank0_print(
@@ -1196,12 +1295,15 @@ def bench_latency(
         local_mixed = local_peaked.clone()
         n_fb = max(1, bs // 20)  # ~5% fallback sequences
         local_mixed[: n_fb * block_size] = (
-            torch.randn((n_fb * block_size, valid_cols), generator=g, device=device) * 0.05
+            torch.randn((n_fb * block_size, valid_cols), generator=g, device=device)
+            * 0.05
         ).to(torch.bfloat16)
 
         cands = torch.randint(0, vocab, (bs, block_size), generator=g, device=device)
         cids = torch.randint(0, vocab, (bs, gamma, k_q), generator=g, device=device)
-        q_rows = torch.full((bs, gamma, k_q), 1.0 / k_q, dtype=torch.float32, device=device)
+        q_rows = torch.full(
+            (bs, gamma, k_q), 1.0 / k_q, dtype=torch.float32, device=device
+        )
         pref = torch.full((bs,), 4096, dtype=torch.int64, device=device)
         s_info = SimpleNamespace(
             temperatures=torch.full((bs, 1), 0.6, dtype=torch.float32, device=device),
@@ -1294,8 +1396,8 @@ def bench_latency(
 class TestKimiK31DFlashSamplingPPU(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA/PPU device is required")
+        if not (torch.cuda.is_available() and get_device_sm() >= 89):
+            raise unittest.SkipTest("SM89+ CUDA/PPU device is required")
         torch.cuda.set_device(0)
         cls.device = torch.device("cuda:0")
 
@@ -1330,7 +1432,7 @@ def main() -> None:
     )
     parser.add_argument("--iters", type=int, default=40, help="Benchmark iterations")
     parser.add_argument("--skip-bench", action="store_true", help="Skip microbenchmark")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
 
     rank, world_size, group, device = init_dist()
     try:
@@ -1356,9 +1458,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if "RANK" in os.environ or any(
+    if any(
         a.startswith(("--batches", "--iters", "--skip-bench")) for a in sys.argv[1:]
-    ):
+    ) or ("RANK" in os.environ and "-f" not in sys.argv[1:]):
         main()
     else:
         unittest.main()

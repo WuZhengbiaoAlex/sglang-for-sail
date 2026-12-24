@@ -32,6 +32,8 @@ Linear chain only (dspark γ chain, topk<=1).
 
 from __future__ import annotations
 
+import sys
+
 import torch
 import triton
 import triton.language as tl
@@ -90,6 +92,19 @@ def drain_pending_kda_commit_events(device=None) -> None:
             torch.cuda.current_stream(dev_idx).wait_event(ev)
 
 
+def _has_pending_kda_lazy_or_events() -> bool:
+    if _KDA_PENDING_COMMIT_EVENTS:
+        return True
+    ppu_mod = sys.modules.get("sglang.kernels.jit.kda_replayssm_ppu")
+    if ppu_mod is not None and (
+        any(ppu_mod._HAS_PENDING_LAZY_COMMIT.values())
+        or any(ppu_mod._LAST_VERIFY_LAZY.values())
+        or any(ppu_mod._RING_MUTATED_BY_LAZY_VERIFY.values())
+    ):
+        return True
+    return False
+
+
 def wait_pending_kda_commit(
     device=None,
     *,
@@ -101,9 +116,15 @@ def wait_pending_kda_commit(
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return
     drain_pending_kda_commit_events(device)
+    if flush_lazy and not _has_pending_kda_lazy_or_events():
+        return
     from sglang.kernels.jit.kda_replayssm_ppu import (
         _HAS_PENDING_LAZY_COMMIT,
+    )
+    from sglang.kernels.jit.kda_replayssm_ppu import (
         flush_pending_kda_commit as _flush_pending_kda_commit,
+    )
+    from sglang.kernels.jit.kda_replayssm_ppu import (
         set_last_verify_lazy,
         set_ring_mutated_by_lazy_verify,
     )
@@ -121,6 +142,7 @@ def wait_pending_kda_commit(
         set_last_verify_lazy(device, True)
         if mark_ring_mutated:
             set_ring_mutated_by_lazy_verify(device, True)
+
 
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
@@ -456,9 +478,11 @@ def commit_kda_replayssm_after_verify(
     from sglang.srt.utils.log_utils import print_info_once
 
     native_correction = getattr(spec_state, "replayssm_correction", None)
+    is_unified_pool = bool(getattr(spec_state, "_is_unified_mamba_pool", False))
     use_fused_lazy = False
     if (
         native_correction is not None
+        and not is_unified_pool
         and ring_indices is None
         and src_indices_raw is None
         and state_batch_indices.is_cuda
@@ -521,9 +545,7 @@ def commit_kda_replayssm_after_verify(
             idx_conv = state_batch_indices.clone()
             last_step = last_correct_step_indices.clone()
             track_conv = (
-                mamba_track_indices.clone()
-                if mamba_track_indices is not None
-                else None
+                mamba_track_indices.clone() if mamba_track_indices is not None else None
             )
             steps_conv = (
                 mamba_steps_to_track.clone()
@@ -576,7 +598,8 @@ def commit_kda_replayssm_after_verify(
                 )
         return
 
-    wait_pending_kda_commit(state_batch_indices.device, flush_lazy=True)
+    if _has_pending_kda_lazy_or_events():
+        wait_pending_kda_commit(state_batch_indices.device, flush_lazy=True)
 
     # Use the public PLA entry point for both exact fold and conv rollback.
     # Width-major conv pools are passed as views; no packing or copy-back.
@@ -636,6 +659,7 @@ def commit_kda_replayssm_after_verify(
 
         if (
             is_sail()
+            and not is_unified_pool
             and kda_commit_overlap_enabled()
             and src_indices_raw is None
             and state_batch_indices.is_cuda
@@ -656,9 +680,7 @@ def commit_kda_replayssm_after_verify(
                 else None
             )
             track_conv = (
-                mamba_track_indices.clone()
-                if mamba_track_indices is not None
-                else None
+                mamba_track_indices.clone() if mamba_track_indices is not None else None
             )
             steps_conv = (
                 mamba_steps_to_track.clone()

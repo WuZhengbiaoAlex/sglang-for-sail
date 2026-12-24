@@ -1,7 +1,6 @@
 #pragma once
 
 #include "topk_v2.cuh"
-
 #include <type_traits>
 
 namespace sglang::device::topk {
@@ -41,17 +40,23 @@ SGL_DEVICE void bf16_add_coarse_warp(uint32_t* histogram, uint32_t bin) {
   if (bin != first && bin != second) atomicAdd(histogram + bin, 1u);
 }
 
-template <uint32_t kLocalVecs, typename ProblemT = TopKProblem,
-          uint32_t FineBits = 3, bool PackedCache = false, bool BatchFineCounts = false, bool AggregateCoarse = false,
-          bool kSkipHead = false>
+template <
+    uint32_t kLocalVecs,
+    typename ProblemT = TopKProblem,
+    uint32_t FineBits = 3,
+    bool PackedCache = false,
+    bool BatchFineCounts = false,
+    bool AggregateCoarse = false,
+    bool kSkipHead = false>
 struct BF16PagedTopKImpl : TopKConfig {
   using Problem = ProblemT;
   static constexpr uint32_t kVecSize = 8;
   static constexpr uint32_t kMaxSeqLen = kBlockSize * kVecSize * kLocalVecs;
   static constexpr bool kRegisterResident = kLocalVecs != 0;
   static_assert(FineBits == 3 || FineBits == 4, "supported BF16 fine widths are 3 and 4");
-  static_assert(!(BatchFineCounts && kSkipHead),
-                "BatchFineCounts requires kSkipHead=false (head-skipped rows need explicit index offset)");
+  static_assert(
+      !(BatchFineCounts && kSkipHead),
+      "BatchFineCounts requires kSkipHead=false (head-skipped rows need explicit index offset)");
   static constexpr uint32_t kFineBits = FineBits;
   static constexpr uint32_t kFineSize = 1u << kFineBits;
   static constexpr uint32_t kFineMask = kFineSize - 1;
@@ -141,7 +146,12 @@ struct BF16PagedTopKImpl : TopKConfig {
 
   template <bool kPairs, bool kFull, typename Emit>
   SGL_DEVICE static void visit(
-      const Vec& vec, uint32_t base, uint32_t input_start, uint32_t length, uint32_t low, bf16x2_t boundary,
+      const Vec& vec,
+      uint32_t base,
+      uint32_t input_start,
+      uint32_t length,
+      uint32_t low,
+      bf16x2_t boundary,
       const Emit& emit) {
     if constexpr (kPairs && kFull) {
 #pragma unroll
@@ -211,7 +221,8 @@ struct BF16PagedTopKImpl : TopKConfig {
   SGL_DEVICE static void select(const Problem& problem, Smem& smem, const Read& read) {
     const auto tx = threadIdx.x;
 #pragma unroll
-    for (uint32_t i = tx; i < kHistSize; i += kBlockSize) smem.histogram[i] = 0;
+    for (uint32_t i = tx; i < kHistSize; i += kBlockSize)
+      smem.histogram[i] = 0;
     if (tx < kFineSize) smem.fine_histogram[tx] = 0;
     if (tx == 0) {
       smem.above_written = 0;
@@ -225,6 +236,8 @@ struct BF16PagedTopKImpl : TopKConfig {
     const auto total_len = problem.seq_len + input_start;
     read([&]<bool kFull>(const Vec& vec, uint32_t base) {
       if constexpr (AggregateCoarse && kFull) {
+        static_assert(
+            !(AggregateCoarse && kSkipHead), "AggregateCoarse requires kSkipHead=false for full-warp collectives");
         // Tail warps keep ordinary atomics: full-mask collectives require all
         // 32 lanes to own complete vectors and enter this callback together.
         const uint32_t warp_end = base - (tx % 32) * kVecSize + 32 * kVecSize;
@@ -275,10 +288,14 @@ struct BF16PagedTopKImpl : TopKConfig {
             } else {
               const uint32_t fine = key & kFineMask;
               const uint32_t inc = 1u << ((fine & 3u) * 8u);
-              if (fine < 4) h0 += inc;
-              else if (fine < 8) h1 += inc;
-              else if (fine < 12) h2 += inc;
-              else h3 += inc;
+              if (fine < 4)
+                h0 += inc;
+              else if (fine < 8)
+                h1 += inc;
+              else if (fine < 12)
+                h2 += inc;
+              else
+                h3 += inc;
             }
           });
 #pragma unroll
@@ -364,8 +381,10 @@ struct BF16PagedTopKImpl : TopKConfig {
       for (uint32_t i = 0; i < kLocalVecs; ++i) {
         const auto vi = tx + i * kBlockSize;
         if (vi < total) {
-          if (vi < full) vectors[i].load(input, vi);
-          else load_tail(vectors[i], input, vi * kVecSize, total_len);
+          if (vi < full)
+            vectors[i].load(input, vi);
+          else
+            load_tail(vectors[i], input, vi * kVecSize, total_len);
 #pragma unroll
           for (uint32_t j = 0; j < kVecSize; ++j) {
             vectors[i][j] = static_cast<uint16_t>(bf16_ordered_key(vectors[i][j]));
@@ -396,8 +415,10 @@ struct BF16PagedTopKImpl : TopKConfig {
             vi += kBlockSize;
             if (vi < full) next.load(input, vi);
             if constexpr (kSkipHead) {
-              if (cur_vi == 0 && input_start != 0) consume.template operator()<false>(current, base);
-              else consume.template operator()<true>(current, base);
+              if (cur_vi == 0 && input_start != 0)
+                consume.template operator()<false>(current, base);
+              else
+                consume.template operator()<true>(current, base);
             } else {
               consume.template operator()<true>(current, base);
             }
@@ -515,7 +536,8 @@ TOPK_KERNEL void bf16_paged_topk_kernel(const __grid_constant__ BF16PagedParams 
   const auto row = blockIdx.x;
   const auto* input = params.scores + row * params.score_stride;
   auto* out = params.page_indices + row * static_cast<int64_t>(params.topk);
-  const auto transform = PageTransform{params.page_table ? params.page_table + row * params.page_table_stride : nullptr, params.page_bits, nullptr};
+  const auto transform = PageTransform{
+      params.page_table ? params.page_table + row * params.page_table_stride : nullptr, params.page_bits, nullptr};
   auto problem = TopKProblem{
       .in = nullptr,  // BF16 input is passed separately.
       .out = out,
@@ -565,8 +587,8 @@ struct BF16PagedTopKKernel {
       TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(page_table.value());
     TensorMatcher({B, K}).with_dtype<int32_t>().with_device(device).verify(page_indices);
     RuntimeCheck(std::has_single_bit(page_size), "page_size must be a power of 2");
-    RuntimeCheck(B.unwrap() <= 1 || S.unwrap() % BF16PagedStreaming::kVecSize == 0,
-                 "BF16 score_stride must be a multiple of 8");
+    RuntimeCheck(
+        B.unwrap() <= 1 || S.unwrap() % BF16PagedStreaming::kVecSize == 0, "BF16 score_stride must be a multiple of 8");
     RuntimeCheck(reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0, "BF16 scores must be 16-byte aligned");
     RuntimeCheck(K.unwrap() > 0 && K.unwrap() <= kMaxTopK, "topk must be in (0, 2048]");
     if (B.unwrap() == 0) return;
@@ -591,8 +613,10 @@ struct BF16PagedTopKKernel {
         launch.launch(bf16_paged_topk_kernel<2, kMode>, params);
       }
     };
-    if (page_table.has_value()) dispatch.template operator()<TopKMode::PAGE_TABLE>();
-    else dispatch.template operator()<TopKMode::INDICES>();
+    if (page_table.has_value())
+      dispatch.template operator()<TopKMode::PAGE_TABLE>();
+    else
+      dispatch.template operator()<TopKMode::INDICES>();
   }
 
   static void transform_packed(
@@ -629,8 +653,8 @@ struct BF16PagedTopKKernel {
       RuntimeCheck(R.unwrap() == B.unwrap(), "page_table must have one row per score row unless row_to_batch is given");
     }
     RuntimeCheck(std::has_single_bit(page_size), "page_size must be a power of 2");
-    RuntimeCheck(B.unwrap() <= 1 || S.unwrap() % BF16PagedStreaming::kVecSize == 0,
-                 "BF16 score_stride must be a multiple of 8");
+    RuntimeCheck(
+        B.unwrap() <= 1 || S.unwrap() % BF16PagedStreaming::kVecSize == 0, "BF16 score_stride must be a multiple of 8");
     RuntimeCheck(reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0, "BF16 scores must be 16-byte aligned");
     RuntimeCheck(K.unwrap() > 0 && K.unwrap() <= kMaxTopK, "topk must be in (0, 2048]");
     if (B.unwrap() == 0) return;

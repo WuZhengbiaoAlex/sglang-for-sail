@@ -24,6 +24,7 @@
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -81,8 +82,7 @@ __device__ __forceinline__ int32_t warp_min_i32(int32_t v) {
 // Bitonic sort ascending by key (int32_t id), carrying float value.
 // Power-of-two size N in {32, 64, 128, 256} executed by all 256 threads
 // (only threads with tid < N/2 swap, all 256 participate in __syncthreads).
-__device__ __forceinline__ void bitonic_sort_asc_id(
-    int32_t* sm_id, float* sm_val, int N) {
+__device__ __forceinline__ void bitonic_sort_asc_id(int32_t* sm_id, float* sm_val, int N) {
   const int tid = static_cast<int>(threadIdx.x);
   const int half = N >> 1;
   for (int k = 2; k <= N; k <<= 1) {
@@ -123,18 +123,18 @@ struct SparseQSmem {
 };
 
 struct SparseQParams {
-  const int64_t* __restrict__ candidates;       // [B, block_size]
-  const float* __restrict__ target_probs;       // [B, block_size, V]
-  const int64_t* __restrict__ candidate_ids;    // [B, gamma, K_q]
-  const float* __restrict__ q_rows;             // [B, gamma, K_q]
-  const float* __restrict__ uniform_samples;    // [B, gamma]
-  const float* __restrict__ uniform_final;      // [B]
-  int32_t* __restrict__ accept_len_out;         // [B]
-  int64_t* __restrict__ bonus_out;              // [B]
+  const int64_t* __restrict__ candidates;     // [B, block_size]
+  const float* __restrict__ target_probs;     // [B, block_size, V]
+  const int64_t* __restrict__ candidate_ids;  // [B, gamma, K_q]
+  const float* __restrict__ q_rows;           // [B, gamma, K_q]
+  const float* __restrict__ uniform_samples;  // [B, gamma]
+  const float* __restrict__ uniform_final;    // [B]
+  int32_t* __restrict__ accept_len_out;       // [B]
+  int64_t* __restrict__ bonus_out;            // [B]
   // Optional classic chain outputs (null when write_chain_out == false)
-  const int64_t* __restrict__ retrive_index;    // [B, block_size]
-  int32_t* __restrict__ predicts_out;           // [B * block_size]
-  int32_t* __restrict__ accept_index_out;       // [B, block_size]
+  const int64_t* __restrict__ retrive_index;  // [B, block_size]
+  int32_t* __restrict__ predicts_out;         // [B * block_size]
+  int32_t* __restrict__ accept_index_out;     // [B, block_size]
   // Strides
   int64_t stride_cand_b;
   int64_t stride_cand_s;
@@ -162,8 +162,7 @@ struct SparseQParams {
 };
 
 template <bool kWriteChainOut>
-__global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
-    SparseQParams p) {
+__global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(SparseQParams p) {
   const int b = static_cast<int>(blockIdx.x);
   if (b >= p.B) return;
 
@@ -212,10 +211,9 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
       const float q_val = warp_sum_f32(lane_q);
       const bool any_bad = (__ballot_sync(0xffffffffu, lane_bad != 0) != 0);
 
-      const float p_val =
-          (draft_tok >= 0 && draft_tok < V)
-              ? p.target_probs[b * p.stride_tp_b + s * p.stride_tp_s + draft_tok * p.stride_tp_v]
-              : 0.0f;
+      const float p_val = (draft_tok >= 0 && draft_tok < V)
+                              ? p.target_probs[b * p.stride_tp_b + s * p.stride_tp_s + draft_tok * p.stride_tp_v]
+                              : 0.0f;
       const float coin = p.uniform_samples[b * p.stride_u_b + s * p.stride_u_s];
       const bool q_is_prob = (!any_bad) && (q_val > 0.0f) && (q_val <= 1.0f);
       const bool accept = q_is_prob && (coin * q_val < p_val);
@@ -226,8 +224,7 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
           if (lane == 0) {
             p.predicts_out[last_acc_gid] = static_cast<int32_t>(draft_tok);
             const int64_t curr_gid = p.retrive_index[b * p.stride_ri_b + step * p.stride_ri_s];
-            p.accept_index_out[b * p.stride_ai_b + num_accept * p.stride_ai_s] =
-                static_cast<int32_t>(curr_gid);
+            p.accept_index_out[b * p.stride_ai_b + num_accept * p.stride_ai_s] = static_cast<int32_t>(curr_gid);
             last_acc_gid = curr_gid;
           }
         }
@@ -336,8 +333,7 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
     __syncthreads();
   }
 
-  const bool vec4_ok =
-      (p.stride_tp_v == 1) && ((reinterpret_cast<uintptr_t>(tp_row) & 15u) == 0u);
+  const bool vec4_ok = (p.stride_tp_v == 1) && ((reinterpret_cast<uintptr_t>(tp_row) & 15u) == 0u);
 
   // -------------------------------------------------------------------------
   // Rare exact Pass-1 guard (<0.01% of rejections when 1 - overlap <= 1e-4)
@@ -349,9 +345,11 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
     int q_cursor = 0;
     for (int v_base = 0; v_base < V; v_base += kTileElems) {
       const int v_end = (v_base + kTileElems < V) ? (v_base + kTileElems) : V;
-      while (q_cursor < U && smem.q_id[q_cursor] < v_base) ++q_cursor;
+      while (q_cursor < U && smem.q_id[q_cursor] < v_base)
+        ++q_cursor;
       int q_end = q_cursor;
-      while (q_end < U && smem.q_id[q_end] < v_end) ++q_end;
+      while (q_end < U && smem.q_id[q_end] < v_end)
+        ++q_end;
       const bool tile_has_q = (q_end > q_cursor);
 
       const int v0 = v_base + tid * 4;
@@ -372,14 +370,17 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
         for (int j = q_cursor; j < q_end; ++j) {
           const int32_t cid = smem.q_id[j];
           const float qv = smem.q_val[j];
-          if (cid == v0) p0 = fmaxf(p0 - qv, 0.0f);
-          else if (cid == v0 + 1) p1 = fmaxf(p1 - qv, 0.0f);
-          else if (cid == v0 + 2) p2 = fmaxf(p2 - qv, 0.0f);
-          else if (cid == v0 + 3) p3 = fmaxf(p3 - qv, 0.0f);
+          if (cid == v0)
+            p0 = fmaxf(p0 - qv, 0.0f);
+          else if (cid == v0 + 1)
+            p1 = fmaxf(p1 - qv, 0.0f);
+          else if (cid == v0 + 2)
+            p2 = fmaxf(p2 - qv, 0.0f);
+          else if (cid == v0 + 3)
+            p3 = fmaxf(p3 - qv, 0.0f);
         }
       }
-      t_dsum += static_cast<double>(p0) + static_cast<double>(p1) +
-                static_cast<double>(p2) + static_cast<double>(p3);
+      t_dsum += static_cast<double>(p0) + static_cast<double>(p1) + static_cast<double>(p2) + static_cast<double>(p3);
       q_cursor = q_end;
     }
 
@@ -389,7 +390,8 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
     if (tid == 0) {
       double exact_norm = 0.0;
 #pragma unroll
-      for (int w = 0; w < kWarps; ++w) exact_norm += smem.warp_dsum[w];
+      for (int w = 0; w < kWarps; ++w)
+        exact_norm += smem.warp_dsum[w];
       if (exact_norm > 1e-12) {
         smem.norm_sum = static_cast<float>(exact_norm);
         smem.use_pure_p = 0;
@@ -414,14 +416,17 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
   float cum_sum = 0.0f;
   int32_t running_last_nz = -1;
   int32_t final_token = -1;
+  __shared__ int32_t sm_found_hit;
   int q_cursor = 0;
   int buf = 0;
 
   for (int v_base = 0; v_base < V; v_base += kTileElems) {
     const int v_end = (v_base + kTileElems < V) ? (v_base + kTileElems) : V;
-    while (q_cursor < U && smem.q_id[q_cursor] < v_base) ++q_cursor;
+    while (q_cursor < U && smem.q_id[q_cursor] < v_base)
+      ++q_cursor;
     int q_end = q_cursor;
-    while (q_end < U && smem.q_id[q_end] < v_end) ++q_end;
+    while (q_end < U && smem.q_id[q_end] < v_end)
+      ++q_end;
     const bool tile_has_q = (q_end > q_cursor);
 
     const int v0 = v_base + tid * 4;
@@ -443,10 +448,14 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
       for (int j = q_cursor; j < q_end; ++j) {
         const int32_t cid = smem.q_id[j];
         const float qv = smem.q_val[j];
-        if (cid == v0) p0 = fmaxf(p0 - qv, 0.0f);
-        else if (cid == v0 + 1) p1 = fmaxf(p1 - qv, 0.0f);
-        else if (cid == v0 + 2) p2 = fmaxf(p2 - qv, 0.0f);
-        else if (cid == v0 + 3) p3 = fmaxf(p3 - qv, 0.0f);
+        if (cid == v0)
+          p0 = fmaxf(p0 - qv, 0.0f);
+        else if (cid == v0 + 1)
+          p1 = fmaxf(p1 - qv, 0.0f);
+        else if (cid == v0 + 2)
+          p2 = fmaxf(p2 - qv, 0.0f);
+        else if (cid == v0 + 3)
+          p3 = fmaxf(p3 - qv, 0.0f);
       }
     }
 
@@ -495,10 +504,14 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
       const float base = cum_sum + warp_base + w_exc;
       int32_t hit = V;
       if (v0 < V && (base + s3 > target_u)) {
-        if (base + s0 > target_u) hit = v0;
-        else if (v0 + 1 < V && (base + s1 > target_u)) hit = v0 + 1;
-        else if (v0 + 2 < V && (base + s2 > target_u)) hit = v0 + 2;
-        else if (v0 + 3 < V) hit = v0 + 3;
+        if (p0 > 0.0f && (base + s0 > target_u))
+          hit = v0;
+        else if (v0 + 1 < V && p1 > 0.0f && (base + s1 > target_u))
+          hit = v0 + 1;
+        else if (v0 + 2 < V && p2 > 0.0f && (base + s2 > target_u))
+          hit = v0 + 2;
+        else if (v0 + 3 < V && p3 > 0.0f)
+          hit = v0 + 3;
       }
       const int32_t w_hit = warp_min_i32(hit);
       if (lane == 0) smem.warp_hit[wid] = w_hit;
@@ -509,9 +522,15 @@ __global__ __launch_bounds__(kThreads) void sparse_q_spec_sample_kernel(
         for (int w = 0; w < kWarps; ++w) {
           if (smem.warp_hit[w] < best) best = smem.warp_hit[w];
         }
-        if (best < V) final_token = best;
+        if (best < V) {
+          final_token = best;
+          sm_found_hit = 1;
+        } else {
+          sm_found_hit = 0;
+        }
       }
-      break;
+      __syncthreads();
+      if (sm_found_hit != 0) break;
     }
 
     cum_sum += tile_total;
@@ -545,29 +564,23 @@ void sparse_q_spec_sample(
     bool write_chain_out) {
   using namespace host;
 
-  RuntimeCheck(candidates.ndim() == 2 && target_probs.ndim() == 3 &&
-                   candidate_ids.ndim() == 3 && q_rows.ndim() == 3 &&
-                   uniform_samples.ndim() == 2 && uniform_final.ndim() == 1 &&
-                   accept_len_out.ndim() == 1 && bonus_out.ndim() == 1,
-               "sparse_q_spec_sample: invalid tensor ranks");
+  RuntimeCheck(
+      candidates.ndim() == 2 && target_probs.ndim() == 3 && candidate_ids.ndim() == 3 && q_rows.ndim() == 3 &&
+          uniform_samples.ndim() == 2 && uniform_final.ndim() == 1 && accept_len_out.ndim() == 1 &&
+          bonus_out.ndim() == 1,
+      "sparse_q_spec_sample: invalid tensor ranks");
 
   const auto dev = target_probs.device();
-  RuntimeCheck(dev.device_type == kDLCUDA &&
-                   candidates.device().device_type == kDLCUDA &&
-                   candidate_ids.device().device_type == kDLCUDA &&
-                   q_rows.device().device_type == kDLCUDA &&
-                   uniform_samples.device().device_type == kDLCUDA &&
-                   uniform_final.device().device_type == kDLCUDA &&
-                   accept_len_out.device().device_type == kDLCUDA &&
-                   bonus_out.device().device_type == kDLCUDA &&
-                   candidates.device().device_id == dev.device_id &&
-                   candidate_ids.device().device_id == dev.device_id &&
-                   q_rows.device().device_id == dev.device_id &&
-                   uniform_samples.device().device_id == dev.device_id &&
-                   uniform_final.device().device_id == dev.device_id &&
-                   accept_len_out.device().device_id == dev.device_id &&
-                   bonus_out.device().device_id == dev.device_id,
-               "sparse_q_spec_sample: all tensors must be on the same CUDA device");
+  RuntimeCheck(
+      dev.device_type == kDLCUDA && candidates.device().device_type == kDLCUDA &&
+          candidate_ids.device().device_type == kDLCUDA && q_rows.device().device_type == kDLCUDA &&
+          uniform_samples.device().device_type == kDLCUDA && uniform_final.device().device_type == kDLCUDA &&
+          accept_len_out.device().device_type == kDLCUDA && bonus_out.device().device_type == kDLCUDA &&
+          candidates.device().device_id == dev.device_id && candidate_ids.device().device_id == dev.device_id &&
+          q_rows.device().device_id == dev.device_id && uniform_samples.device().device_id == dev.device_id &&
+          uniform_final.device().device_id == dev.device_id && accept_len_out.device().device_id == dev.device_id &&
+          bonus_out.device().device_id == dev.device_id,
+      "sparse_q_spec_sample: all tensors must be on the same CUDA device");
 
   const int64_t B64 = candidates.size(0);
   RuntimeCheck(B64 >= 0 && B64 <= INT_MAX, "sparse_q_spec_sample: invalid batch size");
@@ -577,27 +590,31 @@ void sparse_q_spec_sample(
   const int64_t block_size64 = candidates.size(1);
   const int64_t V64 = target_probs.size(2);
   const int64_t K_q64 = candidate_ids.size(2);
-  RuntimeCheck(block_size64 >= 2 && block_size64 <= INT_MAX,
-               "sparse_q_spec_sample: block_size must be in [2, INT_MAX]");
+  RuntimeCheck(
+      block_size64 >= 2 && block_size64 <= INT_MAX, "sparse_q_spec_sample: block_size must be in [2, INT_MAX]");
   RuntimeCheck(V64 >= 1 && V64 <= INT_MAX, "sparse_q_spec_sample: vocab_size must be in [1, INT_MAX]");
   RuntimeCheck(K_q64 >= 1 && K_q64 <= kMaxKq, "sparse_q_spec_sample: K_q must be in [1, 256]");
   const int32_t block_size = static_cast<int32_t>(block_size64);
   const int32_t gamma = block_size - 1;
   const int32_t V = static_cast<int32_t>(V64);
   const int32_t K_q = static_cast<int32_t>(K_q64);
-  RuntimeCheck(target_probs.size(0) == B && target_probs.size(1) == block_size,
-               "sparse_q_spec_sample: target_probs shape mismatch");
-  RuntimeCheck(candidate_ids.size(0) == B && candidate_ids.size(1) == gamma,
-               "sparse_q_spec_sample: candidate_ids shape mismatch");
-  RuntimeCheck(q_rows.size(0) == B && q_rows.size(1) == gamma && q_rows.size(2) == K_q,
-               "sparse_q_spec_sample: q_rows shape mismatch");
-  RuntimeCheck(uniform_samples.size(0) == B && uniform_samples.size(1) >= gamma,
-               "sparse_q_spec_sample: uniform_samples shape mismatch");
+  RuntimeCheck(
+      target_probs.size(0) == B && target_probs.size(1) == block_size,
+      "sparse_q_spec_sample: target_probs shape mismatch");
+  RuntimeCheck(
+      candidate_ids.size(0) == B && candidate_ids.size(1) == gamma,
+      "sparse_q_spec_sample: candidate_ids shape mismatch");
+  RuntimeCheck(
+      q_rows.size(0) == B && q_rows.size(1) == gamma && q_rows.size(2) == K_q,
+      "sparse_q_spec_sample: q_rows shape mismatch");
+  RuntimeCheck(
+      uniform_samples.size(0) == B && uniform_samples.size(1) >= gamma,
+      "sparse_q_spec_sample: uniform_samples shape mismatch");
   RuntimeCheck(uniform_final.size(0) == B, "sparse_q_spec_sample: uniform_final shape mismatch");
-  RuntimeCheck(accept_len_out.size(0) == B && bonus_out.size(0) == B,
-               "sparse_q_spec_sample: output shape mismatch");
-  RuntimeCheck(accept_len_out.stride(0) == 1 && bonus_out.stride(0) == 1,
-               "sparse_q_spec_sample: accept_len_out and bonus_out must be contiguous");
+  RuntimeCheck(accept_len_out.size(0) == B && bonus_out.size(0) == B, "sparse_q_spec_sample: output shape mismatch");
+  RuntimeCheck(
+      accept_len_out.stride(0) == 1 && bonus_out.stride(0) == 1,
+      "sparse_q_spec_sample: accept_len_out and bonus_out must be contiguous");
   RuntimeCheck(is_type<int64_t>(candidates.dtype()), "candidates must be int64");
   RuntimeCheck(is_type<float>(target_probs.dtype()), "target_probs must be float32");
   RuntimeCheck(is_type<int64_t>(candidate_ids.dtype()), "candidate_ids must be int64");
@@ -608,21 +625,19 @@ void sparse_q_spec_sample(
   RuntimeCheck(is_type<int64_t>(bonus_out.dtype()), "bonus_out must be int64");
 
   if (write_chain_out) {
-    RuntimeCheck(retrive_index.ndim() == 2 && predicts_out.ndim() == 1 &&
-                     accept_index_out.ndim() == 2,
-                 "sparse_q_spec_sample: invalid chain output tensor ranks");
-    RuntimeCheck(retrive_index.device().device_type == kDLCUDA &&
-                     predicts_out.device().device_type == kDLCUDA &&
-                     accept_index_out.device().device_type == kDLCUDA &&
-                     retrive_index.device().device_id == dev.device_id &&
-                     predicts_out.device().device_id == dev.device_id &&
-                     accept_index_out.device().device_id == dev.device_id,
-                 "sparse_q_spec_sample: chain outputs must be on same CUDA device");
-    RuntimeCheck(retrive_index.size(0) == B && retrive_index.size(1) == block_size &&
-                     accept_index_out.size(0) == B && accept_index_out.size(1) == block_size &&
-                     predicts_out.size(0) >= static_cast<int64_t>(B) * block_size &&
-                     predicts_out.stride(0) == 1,
-                 "sparse_q_spec_sample: chain output shape or stride mismatch");
+    RuntimeCheck(
+        retrive_index.ndim() == 2 && predicts_out.ndim() == 1 && accept_index_out.ndim() == 2,
+        "sparse_q_spec_sample: invalid chain output tensor ranks");
+    RuntimeCheck(
+        retrive_index.device().device_type == kDLCUDA && predicts_out.device().device_type == kDLCUDA &&
+            accept_index_out.device().device_type == kDLCUDA && retrive_index.device().device_id == dev.device_id &&
+            predicts_out.device().device_id == dev.device_id && accept_index_out.device().device_id == dev.device_id,
+        "sparse_q_spec_sample: chain outputs must be on same CUDA device");
+    RuntimeCheck(
+        retrive_index.size(0) == B && retrive_index.size(1) == block_size && accept_index_out.size(0) == B &&
+            accept_index_out.size(1) == block_size && predicts_out.size(0) >= static_cast<int64_t>(B) * block_size &&
+            predicts_out.stride(0) == 1,
+        "sparse_q_spec_sample: chain output shape or stride mismatch");
     RuntimeCheck(is_type<int64_t>(retrive_index.dtype()), "retrive_index must be int64");
     RuntimeCheck(is_type<int32_t>(predicts_out.dtype()), "predicts_out must be int32");
     RuntimeCheck(is_type<int32_t>(accept_index_out.dtype()), "accept_index_out must be int32");
@@ -666,11 +681,9 @@ void sparse_q_spec_sample(
   p.K_q = K_q;
 
   if (write_chain_out) {
-    LaunchKernel(static_cast<uint32_t>(B), static_cast<uint32_t>(kThreads), dev)(
-        sparse_q_spec_sample_kernel<true>, p);
+    LaunchKernel(static_cast<uint32_t>(B), static_cast<uint32_t>(kThreads), dev)(sparse_q_spec_sample_kernel<true>, p);
   } else {
-    LaunchKernel(static_cast<uint32_t>(B), static_cast<uint32_t>(kThreads), dev)(
-        sparse_q_spec_sample_kernel<false>, p);
+    LaunchKernel(static_cast<uint32_t>(B), static_cast<uint32_t>(kThreads), dev)(sparse_q_spec_sample_kernel<false>, p);
   }
 }
 

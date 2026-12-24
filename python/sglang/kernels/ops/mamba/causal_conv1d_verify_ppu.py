@@ -7,12 +7,11 @@ contiguous `[B*T, D]` BF16 output, populates compact sliding-window scratch
 `[spec_slots+1, T, 3, D]` fallback), and skips the redundant in-place
 `conv_states` write during ReplaySSM verification.
 
-Controlled by `SGLANG_SAIL_KDA_CONV1D_VERIFY` (default `"1"` on PPU).
+Controlled by `SGLANG_SAIL_KDA_CONV1D_VERIFY` (default disabled `"0"`).
 """
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -27,8 +26,9 @@ _VEC = 8
 
 
 def causal_conv1d_verify_ppu_enabled() -> bool:
-    raw = os.environ.get("SGLANG_SAIL_KDA_CONV1D_VERIFY", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_KDA_CONV1D_VERIFY.get()
 
 
 def causal_conv1d_verify_ppu_covered(
@@ -67,9 +67,14 @@ def causal_conv1d_verify_ppu_covered(
     if dim <= 0 or (dim % _VEC) != 0:
         return False
     batch_size = int(conv_state_indices.numel())
+    dev = mixed_qkv.device
     if (
         conv_state_indices.ndim != 1
         or intermediate_state_indices.ndim != 1
+        or not conv_state_indices.is_cuda
+        or not intermediate_state_indices.is_cuda
+        or conv_state_indices.device != dev
+        or intermediate_state_indices.device != dev
         or intermediate_state_indices.numel() != batch_size
         or total_tokens != batch_size * int(draft_token_num)
     ):
@@ -79,6 +84,7 @@ def causal_conv1d_verify_ppu_covered(
         or weight.shape != (dim, 4)
         or weight.dtype not in (torch.float32, torch.bfloat16)
         or not weight.is_cuda
+        or weight.device != dev
         or not weight.is_contiguous()
         or (weight.data_ptr() % 16) != 0
     ):
@@ -89,6 +95,7 @@ def causal_conv1d_verify_ppu_covered(
         or conv_states.shape[2] != dim
         or conv_states.dtype != torch.bfloat16
         or not conv_states.is_cuda
+        or conv_states.device != dev
         or conv_states.stride(2) != 1
         or (conv_states.stride(1) % _VEC) != 0
         or (conv_states.stride(0) % _VEC) != 0
@@ -102,6 +109,7 @@ def causal_conv1d_verify_ppu_covered(
         or intermediate_conv_window.shape[3] != dim
         or intermediate_conv_window.dtype != torch.bfloat16
         or not intermediate_conv_window.is_cuda
+        or intermediate_conv_window.device != dev
         or intermediate_conv_window.stride(3) != 1
         or (intermediate_conv_window.stride(2) % _VEC) != 0
         or (intermediate_conv_window.stride(1) % _VEC) != 0
@@ -173,7 +181,8 @@ def causal_conv1d_verify_ppu(
         return out
     cs_idx = (
         conv_state_indices
-        if conv_state_indices.dtype == torch.int32 and conv_state_indices.is_contiguous()
+        if conv_state_indices.dtype == torch.int32
+        and conv_state_indices.is_contiguous()
         else conv_state_indices.to(torch.int32).contiguous()
     )
     inter_idx = (

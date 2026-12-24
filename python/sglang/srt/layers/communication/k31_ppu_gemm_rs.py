@@ -29,7 +29,9 @@ from sglang.srt.utils.device import is_sail
 logger = logging.getLogger(__name__)
 
 
-def _parse_reserve_sm_min_m(default: int = 640) -> int:
+def _parse_reserve_sm_min_m(default: int | None = None) -> int:
+    if default is None:
+        return max(0, int(envs.SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M.get()))
     raw = os.environ.get("SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M", "").strip()
     if not raw:
         return default
@@ -45,7 +47,9 @@ def _parse_reserve_sm_min_m(default: int = 640) -> int:
         return default
 
 
-def _parse_small_m_reserved_sms(default: int = 1) -> int:
+def _parse_small_m_reserved_sms(default: int | None = None) -> int:
+    if default is None:
+        return max(0, int(envs.SGLANG_SAIL_K31_O_PROJ_RS_SMALL_M_RESERVED_SMS.get()))
     raw = os.environ.get(
         "SGLANG_SAIL_K31_O_PROJ_RS_SMALL_M_RESERVED_SMS", ""
     ).strip()
@@ -135,15 +139,19 @@ class _SharedWorkspace:
         self.reserved_sms = reserved_sms
         self.max_num_sms = max(1, phys_sms - reserved_sms)
         self.eplb_active = _is_eplb_active()
-        self.reserve_sm_min_m = _parse_reserve_sm_min_m(640)
-        self.small_m_reserved_sms = _parse_small_m_reserved_sms(1)
+        self.reserve_sm_min_m = _parse_reserve_sm_min_m()
+        self.small_m_reserved_sms = _parse_small_m_reserved_sms()
 
     def apply(self, x_q, x_scale, weight, weight_scale):
         stream = torch.cuda.current_stream()
+        in_capture = torch.cuda.is_current_stream_capturing()
         # The workspace's packet epochs are shared across layers. Preserve
-        # their order even when a caller switches streams; graph capture
-        # records the same dependency. No event is added on the usual stream.
-        if self.last_stream is not None and self.last_stream != stream:
+        # their order when switching streams in eager execution; during CUDA
+        # graph capture, skip cross-stream wait_stream (which fails with
+        # cudaErrorStreamCaptureIsolation if last_stream is outside capture).
+        if in_capture:
+            self.last_stream = None
+        elif self.last_stream is not None and self.last_stream != stream:
             stream.wait_stream(self.last_stream)
         out = torch.empty(
             (x_q.shape[0] // self.group.world_size, weight.shape[0]),
@@ -184,7 +192,8 @@ class _SharedWorkspace:
                 out,
                 workspace=self.workspace,
             )
-        self.last_stream = stream
+        if not in_capture:
+            self.last_stream = stream
         shape = (x_q.shape[0], weight.shape[0], weight.shape[1])
         if shape not in self.logged_shapes:
             logger.info(

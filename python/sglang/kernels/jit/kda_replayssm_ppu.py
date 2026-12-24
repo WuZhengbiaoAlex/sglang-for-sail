@@ -1,14 +1,13 @@
 """PPU0015 KDA compact verification and accepted-prefix state recovery."""
 
 from dataclasses import dataclass
-import os
 from typing import Optional
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sail
 
 
 @dataclass
@@ -44,20 +43,18 @@ def _is_pp_gt_1() -> bool:
     try:
         from sglang.srt.runtime_context import get_parallel
 
-        if get_parallel().pp_group.world_size > 1:
-            return True
+        return get_parallel().pp_size > 1
     except Exception:
-        pass
-    return False
+        return False
 
 
 def kda_fused_lazy_commit_enabled() -> bool:
     """Whether fused lazy-commit into next-step TC-WY verify is enabled."""
-    raw = os.environ.get("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0").strip().lower()
-    if raw in ("0", "false", "off", "no"):
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get():
         return False
-    tc_wy_raw = os.environ.get("SGLANG_SAIL_KDA_VERIFY_TC_WY", "0").strip().lower()
-    if tc_wy_raw in ("0", "false", "off", "no"):
+    if envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get() <= 0:
         return False
     if _is_pp_gt_1():
         return False
@@ -66,8 +63,9 @@ def kda_fused_lazy_commit_enabled() -> bool:
 
 def kda_selective_slot_flush_enabled() -> bool:
     """Whether per-slot selective flush is used for KDA lazy-commit slot ops."""
-    raw = os.environ.get("SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH.get()
 
 
 def kda_fused_lazy_commit_min_bs() -> int:
@@ -77,13 +75,9 @@ def kda_fused_lazy_commit_min_bs() -> int:
     register pressure of fused lazy-commit, whereas bs >= 24 benefit strongly
     from eliminating the second full-state HBM read.
     """
-    raw = os.environ.get("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT_MIN_BS", "24").strip()
-    if not raw:
-        return 24
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 24
+    from sglang.srt.environ import envs
+
+    return max(1, int(envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT_MIN_BS.get()))
 
 
 def set_last_verify_lazy(device, enabled: bool) -> None:
@@ -106,7 +100,9 @@ def set_ring_mutated_by_lazy_verify(
     temporal: Optional[torch.Tensor] = None,
 ) -> None:
     dev_idx = _resolve_cuda_dev_idx(
-        device if device is not None else (temporal.device if temporal is not None else None)
+        device
+        if device is not None
+        else (temporal.device if temporal is not None else None)
     )
     if dev_idx is None:
         return
@@ -139,14 +135,20 @@ def is_lazy_verify_ring_mutated(
     temporal: Optional[torch.Tensor] = None,
 ) -> bool:
     dev_idx = _resolve_cuda_dev_idx(
-        device if device is not None else (temporal.device if temporal is not None else None)
+        device
+        if device is not None
+        else (temporal.device if temporal is not None else None)
     )
     if dev_idx is None:
         return False
     if temporal is not None:
         target_ptr = int(temporal.untyped_storage().data_ptr())
         for (k_dev, k_ptr, _), tbl in _LAZY_COMMIT_TABLES.items():
-            if k_dev == dev_idx and k_ptr == target_ptr and tbl.ring_mutated_by_lazy_verify:
+            if (
+                k_dev == dev_idx
+                and k_ptr == target_ptr
+                and tbl.ring_mutated_by_lazy_verify
+            ):
                 return True
         return False
     return bool(_RING_MUTATED_BY_LAZY_VERIFY.get(dev_idx, False))
@@ -215,6 +217,7 @@ def is_kda_lazy_verify_eligible(
     dt_f32: Optional[torch.Tensor] = None,
     device=None,
     check_captured_graph: bool = False,
+    allow_lazy: bool = True,
 ) -> bool:
     """Single deterministic eligibility predicate for fused KDA lazy-verify.
 
@@ -223,7 +226,8 @@ def is_kda_lazy_verify_eligible(
     (and pre/post-verify hooks) agree on whether fused lazy-verify will run.
     """
     if (
-        in_capture
+        not allow_lazy
+        or in_capture
         or rewritten_idle
         or topk > 1
         or not is_target_verify
@@ -391,7 +395,9 @@ def clear_pending_lazy_commit_slots(
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return
     dev_idx = _resolve_cuda_dev_idx(
-        device if device is not None else (temporal.device if temporal is not None else None)
+        device
+        if device is not None
+        else (temporal.device if temporal is not None else None)
     )
     if dev_idx is None:
         return
@@ -557,9 +563,7 @@ def _verify_fast_bf16(
     )
 
 
-@register_custom_op(
-    mutates_args=["state", "correction", "key", "decay", "out"]
-)
+@register_custom_op(mutates_args=["state", "correction", "key", "decay", "out"])
 def _verify_lazy(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -600,9 +604,7 @@ def _verify_lazy(
     )
 
 
-@register_custom_op(
-    mutates_args=["state", "correction", "key", "decay", "out"]
-)
+@register_custom_op(mutates_args=["state", "correction", "key", "decay", "out"])
 def _verify_lazy_fast_bf16(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -912,7 +914,9 @@ def flush_pending_kda_commit(
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return
     dev_idx = _resolve_cuda_dev_idx(
-        device if device is not None else (temporal.device if temporal is not None else None)
+        device
+        if device is not None
+        else (temporal.device if temporal is not None else None)
     )
     if dev_idx is None:
         return
@@ -930,6 +934,9 @@ def flush_pending_kda_commit(
     if temporal is None:
         if not _HAS_PENDING_LAZY_COMMIT.get(dev_idx, False):
             if not use_selective:
+                for (k_dev, _, _), tbl in list(_LAZY_COMMIT_TABLES.items()):
+                    if k_dev == dev_idx:
+                        tbl.ring_mutated_by_lazy_verify = False
                 _LAST_VERIFY_LAZY[dev_idx] = False
                 _RING_MUTATED_BY_LAZY_VERIFY[dev_idx] = False
             return
@@ -997,6 +1004,15 @@ def flush_pending_kda_commit(
         return
 
     if not _HAS_PENDING_LAZY_COMMIT.get(dev_idx, False):
+        if not use_selective:
+            target_ptr = int(temporal.untyped_storage().data_ptr())
+            for (k_dev, k_ptr, _), tbl in list(_LAZY_COMMIT_TABLES.items()):
+                if k_dev == dev_idx and k_ptr == target_ptr:
+                    tbl.ring_mutated_by_lazy_verify = False
+            _RING_MUTATED_BY_LAZY_VERIFY[dev_idx] = any(
+                k_dev == dev_idx and t.has_pending and t.ring_mutated_by_lazy_verify
+                for (k_dev, _, _), t in _LAZY_COMMIT_TABLES.items()
+            )
         return
     target_ptr = int(temporal.untyped_storage().data_ptr())
     matching = [
@@ -1005,6 +1021,14 @@ def flush_pending_kda_commit(
         if k_dev == dev_idx and k_ptr == target_ptr and tbl.has_pending
     ]
     if not matching:
+        if not use_selective:
+            for (k_dev, k_ptr, _), tbl in list(_LAZY_COMMIT_TABLES.items()):
+                if k_dev == dev_idx and k_ptr == target_ptr:
+                    tbl.ring_mutated_by_lazy_verify = False
+            _RING_MUTATED_BY_LAZY_VERIFY[dev_idx] = any(
+                k_dev == dev_idx and t.has_pending and t.ring_mutated_by_lazy_verify
+                for (k_dev, _, _), t in _LAZY_COMMIT_TABLES.items()
+            )
         return
     for tbl in matching:
         if tbl.ring_mutated_by_lazy_verify:
@@ -1057,6 +1081,10 @@ def flush_pending_kda_commit(
         if not use_selective:
             tbl.has_pending = False
             tbl.ring_mutated_by_lazy_verify = False
+            tbl.temporal = None
+            tbl.correction = None
+            tbl.normkey = None
+            tbl.decay = None
     if not use_selective:
         _refresh_device_pending_flag(dev_idx)
         _LAST_VERIFY_LAZY[dev_idx] = False
@@ -1086,6 +1114,7 @@ def target_verify(
     pending_accept: Optional[torch.Tensor] = None,
     pending_track: Optional[torch.Tensor] = None,
     pending_track_step: Optional[torch.Tensor] = None,
+    allow_lazy: bool = True,
 ):
     """Read the committed state and record one FP32 update per draft token.
 
@@ -1099,11 +1128,7 @@ def target_verify(
     batch_size = int(cache_indices.numel())
     if batch_size == 0:
         return out
-    if (
-        b.ndim == 3
-        and b.shape == (1, q.shape[1], q.shape[2])
-        and b.stride(2) == 1
-    ):
+    if b.ndim == 3 and b.shape == (1, q.shape[1], q.shape[2]) and b.stride(2) == 1:
         b_view = b
     elif b.ndim == 2 and b.shape == (q.shape[1], q.shape[2]) and b.stride(1) == 1:
         b_view = b.unsqueeze(0)
@@ -1118,11 +1143,11 @@ def target_verify(
     capturing = torch.cuda.is_current_stream_capturing()
 
     use_lazy_ptrs = None
-    if pending_accept is not None:
+    if allow_lazy and pending_accept is not None:
         if pending_track is None or pending_track_step is None:
             raise ValueError("pending_accept/track/track_step must all be provided")
         use_lazy_ptrs = (pending_accept, pending_track, pending_track_step)
-    elif is_kda_lazy_verify_eligible(
+    elif allow_lazy and is_kda_lazy_verify_eligible(
         batch_size=batch_size,
         in_capture=False,
         rewritten_idle=False,
@@ -1141,10 +1166,9 @@ def target_verify(
         dt_f32=dt_f32,
         device=ssm_states.device,
         check_captured_graph=False,
+        allow_lazy=allow_lazy,
     ):
-        tbl = get_or_create_lazy_commit_table(
-            ssm_states, num_slots=ssm_states.shape[0]
-        )
+        tbl = get_or_create_lazy_commit_table(ssm_states, num_slots=ssm_states.shape[0])
         if tbl is None:
             if capturing:
                 raise RuntimeError(
@@ -1202,9 +1226,7 @@ def target_verify(
         # via fused lazy-verify), and mark last verify non-lazy so subsequent
         # commit runs eagerly.
         flush_pending_kda_commit(ssm_states.device, temporal=ssm_states)
-        set_ring_mutated_by_lazy_verify(
-            ssm_states.device, False, temporal=ssm_states
-        )
+        set_ring_mutated_by_lazy_verify(ssm_states.device, False, temporal=ssm_states)
         set_last_verify_lazy(ssm_states.device, False)
 
     verify_op = _verify_fast_bf16 if fast_bf16 else _verify

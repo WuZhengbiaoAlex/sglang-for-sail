@@ -214,6 +214,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
                     lower_bound=lower_bound,
                     retrieve_parent_token=retrieve_parent_token,
                     fast_bf16=(tc_wy_mode == 2),
+                    allow_lazy=bool(kwargs.get("allow_lazy", True)),
                 )
             raise ValueError(
                 "SAIL native KDA ReplaySSM verify requires SGLANG_SAIL_KDA_VERIFY_TC_WY > 0, "

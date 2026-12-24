@@ -1301,9 +1301,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         parallel = get_parallel()
         group = (
-            parallel.attn_tp_group
-            if target_lp.use_attn_tp_group
-            else parallel.tp_group
+            parallel.attn_tp_group if target_lp.use_attn_tp_group else parallel.tp_group
         )
         lm_head_tp_size = getattr(lm_head, "tp_size", None)
         if lm_head_tp_size is not None and int(lm_head_tp_size) != int(
@@ -1426,7 +1424,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             }
         return candidates
 
-    def _maybe_init_tier2_graph_runner(self, *, capture_decode_cuda_graph: bool) -> None:
+    def _maybe_init_tier2_graph_runner(
+        self, *, capture_decode_cuda_graph: bool
+    ) -> None:
         if not (
             is_sail()
             and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get()
@@ -1475,8 +1475,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         if not (
-            capture_decode_cuda_graph
-            and envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_GRAPH.get()
+            capture_decode_cuda_graph and envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_GRAPH.get()
         ):
             return
         block_size = int(self.block_size)
@@ -1512,11 +1511,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return
 
         capture_bs = sorted(
-            {
-                int(b)
-                for b in get_exec().graph.cuda_graph_config.decode.bs
-                if int(b) > 0
-            }
+            {int(b) for b in get_exec().graph.cuda_graph_config.decode.bs if int(b) > 0}
         )
         if not capture_bs:
             return
@@ -1631,8 +1626,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             has_grammar=bool(batch.has_grammar),
             has_beam_tail=getattr(batch, "beam_tail", None) is not None,
             simulate_real_draft_token=(
-                SIMULATE_ACC_LEN > 0
-                and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+                SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
             ),
             reqs=getattr(batch, "reqs", None),
             max_top_k=(

@@ -1378,11 +1378,17 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
+        from sglang.srt.utils.device import is_sail
+
         return (
             self.defer_plain_gather
             and not self.final_logit_softcapping
             and self.do_tensor_parallel_all_gather
             and not self.do_tensor_parallel_all_gather_dp_attn
+            and (
+                not self.use_attn_tp_group
+                or (is_sail() and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get())
+            )
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)

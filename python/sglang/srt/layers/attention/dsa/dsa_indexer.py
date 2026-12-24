@@ -420,7 +420,14 @@ def _ppu_dsa_logits_stride_pad(max_seq_len: int, elem_bytes: int = 2) -> int:
     """
     if not is_sail() or max_seq_len < 262144:
         return 0
-    raw = os.environ.get("SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD", "").strip().lower()
+    if not envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get():
+        return 0
+    try:
+        if get_parallel().attn_dcp_size > 1:
+            return 0
+    except Exception:
+        pass
+    raw = str(envs.SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD.get()).strip().lower()
     if raw == "auto":
         aligned_stride_bytes = ((max_seq_len + 511) // 512) * 512 * elem_bytes
         rem = aligned_stride_bytes % (2 * 1024 * 1024)
@@ -428,7 +435,7 @@ def _ppu_dsa_logits_stride_pad(max_seq_len: int, elem_bytes: int = 2) -> int:
             return 16384
         return 0
     try:
-        pad = envs.SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD.get()
+        pad = int(raw)
     except ValueError:
         logger.warning(
             "Ignoring invalid SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD=%r "

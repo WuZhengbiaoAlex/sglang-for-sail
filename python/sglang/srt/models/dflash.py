@@ -61,7 +61,7 @@ from sglang.srt.models.utils import (
     bind_or_assign,
     keeps_no_quant_config,
 )
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -1274,6 +1274,7 @@ class DFlashDraftModel(nn.Module):
             _is_sail
             and not self.is_nemotron_35_draft
             and quant_config is None
+            and not (get_lora().enable_lora or get_lora().lora_paths)
             and envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
         )
         self._use_replicated_fc = self.quantizable or self._use_sail_w8a8_fc
@@ -1341,16 +1342,23 @@ class DFlashDraftModel(nn.Module):
             _is_sail
             and quant_config is None
             and not self.is_nemotron_35_draft
+            and not (get_lora().enable_lora or get_lora().lora_paths)
             and (
                 envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
                 or envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
             )
         ):
             from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+                SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR,
                 sail_enable_dflash_mlp_fp8,
             )
 
-            sail_enable_dflash_mlp_fp8(self)
+            if sail_enable_dflash_mlp_fp8(self) > 0:
+                self._in_memory_weight_update_error = (
+                    SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
+                )
+                self._weight_export_error = SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR
 
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
@@ -1757,16 +1765,32 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         num_slices = int(self.num_context_features)
         slice_size = int(target_hidden.shape[-1]) // num_slices
         slices = target_hidden.view(target_hidden.shape[0], num_slices, slice_size)
-        compute_dtype = self.fc.weight.dtype
+        is_online_fp8_fc = bool(
+            getattr(
+                getattr(self.fc, "quant_method", None),
+                "is_online_channelwise_fp8",
+                False,
+            )
+        )
+        compute_dtype = torch.bfloat16 if is_online_fp8_fc else self.fc.weight.dtype
         if slices.dtype != compute_dtype:
             slices = slices.to(compute_dtype)
         normed = torch.empty_like(slices)
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self._use_replicated_fc:
-            projected = projected[0]
+        if is_online_fp8_fc and fused.shape[0] > 4096:
+            chunks = []
+            for start in range(0, fused.shape[0], 4096):
+                part = self.fc(fused[start : start + 4096])
+                if self._use_replicated_fc:
+                    part = part[0]
+                chunks.append(part)
+            projected = torch.cat(chunks, dim=0)
+        else:
+            projected = self.fc(fused)
+            if self._use_replicated_fc:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
 

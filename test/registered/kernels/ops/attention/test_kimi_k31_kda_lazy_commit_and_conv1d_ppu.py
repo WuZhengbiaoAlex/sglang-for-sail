@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical & CUDA-Graph tests for Patch 31 KDA lazy-commit & Conv1D verify.
+"""Numerical & CUDA-Graph tests for PPU KDA lazy-commit & Conv1D verify.
 
 Covers:
-  1. Win A1: per-CTA folded fast path inside commit_kernel<State, true>.
-  2. Win A2: fused lazy-commit inside verify_tc_wy_kernel (multi-step,
+  1. Per-CTA folded fast path inside commit_kernel<State, true>.
+  2. Fused lazy-commit inside verify_tc_wy_kernel (multi-step,
      multi-layer, partial-batch/paused slots, track crossings, GPU-only flush,
      and CUDA Graph capture + multi-step replay).
-  3. Win B1: zero-SMEM causal_conv1d_verify_ppu + deduplicated sliding-window
+  3. Zero-SMEM causal_conv1d_verify_ppu + deduplicated sliding-window
      scratch + fused_conv_window_scatter_with_mask rollback & track snapshot.
 """
 
@@ -19,14 +19,15 @@ from typing import List, Optional
 import pytest
 import torch
 
+from sglang.srt.utils import get_device_sm
 from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_sail(),
-    reason="PPU KDA lazy-commit and Conv1D verify tests require PPU",
+    not (torch.cuda.is_available() and is_sail() and get_device_sm() >= 89),
+    reason="PPU KDA lazy-commit and Conv1D verify tests require SM89+ SAIL PPU",
 )
 
 
@@ -86,8 +87,8 @@ def _ref_commit_sequential(
         ts = int(steps[b].item()) if steps is not None else -1
         h = out[:, slot].float()  # [L, H, 128, 128]
         for t in range(n):
-            d_t = decay[:, slot, :, t, :].unsqueeze(-2)       # [L, H, 1, 128]
-            k_t = key[:, slot, :, t, :].unsqueeze(-2)         # [L, H, 1, 128]
+            d_t = decay[:, slot, :, t, :].unsqueeze(-2)  # [L, H, 1, 128]
+            k_t = key[:, slot, :, t, :].unsqueeze(-2)  # [L, H, 1, 128]
             u_t = correction[:, slot, :, t, :].unsqueeze(-1)  # [L, H, 128, 1]
             h = h * d_t + u_t * k_t
             if tr >= 0 and t == ts:
@@ -97,7 +98,7 @@ def _ref_commit_sequential(
 
 
 # ---------------------------------------------------------------------------
-# Win A1: Per-CTA folded fast path in commit_kernel<State, true>
+# Per-CTA folded fast path in commit_kernel<State, true>
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_win_a1_commit_track_per_cta_folded(state_dtype):
@@ -107,16 +108,24 @@ def test_win_a1_commit_track_per_cta_folded(state_dtype):
     device = torch.device("cuda:0")
     Layers, Slots, H, L, B = 4, 96, 12, 5, 32
 
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=state_dtype, device=device) * 0.25
-    correction = torch.randn((Layers, Slots, H, L, 128), dtype=torch.float32, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=state_dtype, device=device)
+        * 0.25
+    )
+    correction = (
+        torch.randn((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+        * 0.2
+    )
     key = torch.randn((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
     key = key / (key.norm(dim=-1, keepdim=True) + 1e-6)
-    decay = torch.empty((Layers, Slots, H, L, 128), dtype=torch.float32, device=device).uniform_(0.6, 0.99)
+    decay = torch.empty(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    ).uniform_(0.6, 0.99)
 
     indices = torch.arange(1, B + 1, dtype=torch.int32, device=device)
     indices[-2] = -1  # pad slot
     accepts = torch.randint(1, L + 1, (B,), dtype=torch.int32, device=device)
-    accepts[-1] = 0   # zero-accept slot
+    accepts[-1] = 0  # zero-accept slot
 
     tracks = torch.full((B,), -1, dtype=torch.int32, device=device)
     steps = torch.full((B,), -1, dtype=torch.int32, device=device)
@@ -128,7 +137,9 @@ def test_win_a1_commit_track_per_cta_folded(state_dtype):
     tracks[15] = 66
     steps[15] = int(accepts[15].item())  # out-of-range step: must not write track slot
 
-    ref = _ref_commit_sequential(state_init, correction, key, decay, indices, accepts, tracks, steps)
+    ref = _ref_commit_sequential(
+        state_init, correction, key, decay, indices, accepts, tracks, steps
+    )
 
     state_got = state_init.clone()
     commit(state_got, correction, key, decay, indices, accepts, tracks, steps)
@@ -140,7 +151,7 @@ def test_win_a1_commit_track_per_cta_folded(state_dtype):
 
     if state_dtype == torch.float32:
         max_diff = (state_got - ref).abs().max().item()
-        assert max_diff <= 1e-5, f"Win A1 FP32 max_diff={max_diff} > 1e-5"
+        assert max_diff <= 1e-5, f"folded commit FP32 max_diff={max_diff} > 1e-5"
     else:
         # In BF16, folded vs sequential FP32 accumulation differs by ~1e-7,
         # which can round across a BF16 midpoint by at most 1 ULP on ~1/10^7
@@ -161,7 +172,9 @@ def test_win_a1_commit_track_per_cta_folded(state_dtype):
     # Verify untouched track slot 66 stayed identical to init
     assert torch.equal(state_got[:, 66], state_init[:, 66])
     # Verify pad slot / zero-accept slot remained intact
-    assert torch.equal(state_got[:, int(indices[-1].item())], state_init[:, int(indices[-1].item())])
+    assert torch.equal(
+        state_got[:, int(indices[-1].item())], state_init[:, int(indices[-1].item())]
+    )
 
 
 def test_win_a1_commit_persistent_track():
@@ -209,22 +222,36 @@ for b, tr, ts in [(0, 64, 0), (7, 65, int(accepts[7].item()) - 1)]:
     assert (s_track[:, slot].float() - h.to(torch.bfloat16).float()).abs().max().item() <= 1e-3
 print("PERSISTENT_TRACK_OK")
 """
-    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    res = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert "PERSISTENT_TRACK_OK" in res.stdout
 
 
 # ---------------------------------------------------------------------------
-# Win A2: Fused Lazy-Commit into verify_tc_wy_kernel
+# Fused Lazy-Commit into verify_tc_wy_kernel
 # ---------------------------------------------------------------------------
 def _make_verify_inputs(B, T, H, device, seed):
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     N = B * T
-    q = torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g) * 0.5
-    k = torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g) * 0.5
-    v = torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g) * 0.5
-    a = torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    q = (
+        torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.5
+    )
+    k = (
+        torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.5
+    )
+    v = (
+        torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.5
+    )
+    a = (
+        torch.randn((1, N, H, 128), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.5
+    )
     b = torch.randn((1, N, H), dtype=torch.bfloat16, device=device, generator=g) * 0.5
     return q, k, v, a, b
 
@@ -249,11 +276,16 @@ def test_win_a2_multistep_multilayer_lazy_commit(fast_bf16, monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
 
     # Unfused reference state
     state_ref = state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref = torch.zeros_like(corr_ref)
     dec_ref = torch.zeros_like(corr_ref)
 
@@ -343,7 +375,9 @@ def test_win_a2_multistep_multilayer_lazy_commit(fast_bf16, monkeypatch):
         torch.cuda.synchronize()
         for lyr in range(Layers):
             diff = (outs_lazy[lyr].float() - outs_ref[lyr].float()).abs().max().item()
-            assert diff <= 1e-3, f"step={step_idx} lyr={lyr} fast={fast_bf16} out diff={diff}"
+            assert diff <= 1e-3, (
+                f"step={step_idx} lyr={lyr} fast={fast_bf16} out diff={diff}"
+            )
 
     # Flush final pending commit and verify full state + track slots match
     flush_pending_kda_commit(device)
@@ -372,10 +406,15 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
 
     state_ref, state_lazy = state_init.clone(), state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
     corr_lazy, key_lazy, dec_lazy = (
         torch.zeros_like(corr_ref),
@@ -399,9 +438,18 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_ref[lyr], cache_indices=idx0,
-            correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_ref[lyr],
+            cache_indices=idx0,
+            correction=corr_ref[lyr],
+            key=key_ref[lyr],
+            decay=dec_ref[lyr],
             lower_bound=lower_bound,
         )
     commit(state_ref, corr_ref, key_ref, dec_ref, idx0, acc0, tr0, st0)
@@ -409,15 +457,30 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx0,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx0,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
     assert get_lazy_verify_call_count(device) == Layers
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx0, accepts=acc0, tracks=tr0, steps=st0,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx0,
+        accepts=acc0,
+        tracks=tr0,
+        steps=st0,
     )
     assert has_pending_lazy_commit(device)
 
@@ -431,9 +494,18 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     for lyr in range(Layers):
         out1_ref.append(
             target_verify(
-                q=q1, k=k1, v=v1, a=a1, b=b1, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_ref[lyr], cache_indices=idx1,
-                correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+                q=q1,
+                k=k1,
+                v=v1,
+                a=a1,
+                b=b1,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_ref[lyr],
+                cache_indices=idx1,
+                correction=corr_ref[lyr],
+                key=key_ref[lyr],
+                decay=dec_ref[lyr],
                 lower_bound=lower_bound,
             )
         )
@@ -444,16 +516,29 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     for lyr in range(Layers):
         out1_lazy.append(
             target_verify(
-                q=q1, k=k1, v=v1, a=a1, b=b1, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_lazy[lyr], cache_indices=idx1,
-                correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+                q=q1,
+                k=k1,
+                v=v1,
+                a=a1,
+                b=b1,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_lazy[lyr],
+                cache_indices=idx1,
+                correction=corr_lazy[lyr],
+                key=key_lazy[lyr],
+                decay=dec_lazy[lyr],
                 lower_bound=lower_bound,
             )
         )
     assert get_lazy_verify_call_count(device) == 2 * Layers
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx1, accepts=acc1,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx1,
+        accepts=acc1,
     )
 
     # Flush ALL pending slots (must flush active [1..24] AND paused [25..32] + track slots 70, 71!)
@@ -462,7 +547,9 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     torch.cuda.synchronize()
 
     for lyr in range(Layers):
-        assert (out1_lazy[lyr].float() - out1_ref[lyr].float()).abs().max().item() <= 1e-3
+        assert (
+            out1_lazy[lyr].float() - out1_ref[lyr].float()
+        ).abs().max().item() <= 1e-3
     assert (state_lazy.float() - state_ref.float()).abs().max().item() <= 1e-3
 
     # Step 2: verify after flush (pending_accept == 0) with previously paused slots
@@ -471,9 +558,18 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
     out2_ref = [
         target_verify(
-            q=q2, k=k2, v=v2, a=a2, b=b2, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_ref[lyr], cache_indices=idx2,
-            correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+            q=q2,
+            k=k2,
+            v=v2,
+            a=a2,
+            b=b2,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_ref[lyr],
+            cache_indices=idx2,
+            correction=corr_ref[lyr],
+            key=key_ref[lyr],
+            decay=dec_ref[lyr],
             lower_bound=lower_bound,
         )
         for lyr in range(Layers)
@@ -481,9 +577,18 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     out2_lazy = [
         target_verify(
-            q=q2, k=k2, v=v2, a=a2, b=b2, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx2,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q2,
+            k=k2,
+            v=v2,
+            a=a2,
+            b=b2,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx2,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
         for lyr in range(Layers)
@@ -491,7 +596,9 @@ def test_win_a2_partial_batch_paused_slots_and_flush(monkeypatch):
     assert get_lazy_verify_call_count(device) == 3 * Layers
     torch.cuda.synchronize()
     for lyr in range(Layers):
-        assert (out2_lazy[lyr].float() - out2_ref[lyr].float()).abs().max().item() <= 1e-3
+        assert (
+            out2_lazy[lyr].float() - out2_ref[lyr].float()
+        ).abs().max().item() <= 1e-3
 
 
 def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
@@ -518,14 +625,21 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
     conv_init = torch.randn((Layers, Slots, 3, D), dtype=torch.bfloat16, device=device)
 
     state_ref = state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
     conv_ref = conv_init.clone()
-    inter_ref = torch.zeros((Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device)
+    inter_ref = torch.zeros(
+        (Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device
+    )
 
     state_lazy = state_init.clone()
     corr_lazy, key_lazy, dec_lazy = (
@@ -534,7 +648,9 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
         torch.zeros_like(corr_ref),
     )
     conv_lazy = conv_init.clone()
-    inter_lazy = torch.zeros((Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device)
+    inter_lazy = torch.zeros(
+        (Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device
+    )
 
     spec_lazy = _MockSpecState(
         conv=[conv_lazy],
@@ -559,9 +675,18 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_COMMIT_OVERLAP", "1")
     for lyr in range(Layers):
         target_verify(
-            q=q_buf, k=k_buf, v=v_buf, a=a_buf, b=b_buf, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx_buf,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q_buf,
+            k=k_buf,
+            v=v_buf,
+            a=a_buf,
+            b=b_buf,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx_buf,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
     assert get_lazy_verify_call_count(device) == Layers
@@ -573,9 +698,18 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
         for lyr in range(Layers):
             graph_outs.append(
                 target_verify(
-                    q=q_buf, k=k_buf, v=v_buf, a=a_buf, b=b_buf, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                    ssm_states=state_lazy[lyr], cache_indices=idx_buf,
-                    correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+                    q=q_buf,
+                    k=k_buf,
+                    v=v_buf,
+                    a=a_buf,
+                    b=b_buf,
+                    A_log=A_log[lyr],
+                    dt_bias=dt_bias[lyr],
+                    ssm_states=state_lazy[lyr],
+                    cache_indices=idx_buf,
+                    correction=corr_lazy[lyr],
+                    key=key_lazy[lyr],
+                    decay=dec_lazy[lyr],
                     lower_bound=lower_bound,
                 )
             )
@@ -603,7 +737,9 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
         t_steps[step_idx] = 0
 
         # Populate matching dense conv intermediate scratch
-        inter_data = torch.randn((Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device)
+        inter_data = torch.randn(
+            (Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device
+        )
         inter_ref.copy_(inter_data)
         inter_lazy.copy_(inter_data)
 
@@ -620,7 +756,9 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
             mamba_steps_to_track=t_steps,
             verify_batch_size=B,
         )
-        assert has_pending_lazy_commit(device), "replay commit must use lazy path even when orig_bs=20 < 24"
+        assert has_pending_lazy_commit(device), (
+            "replay commit must use lazy path even when orig_bs=20 < 24"
+        )
 
         # Unfused eager reference
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
@@ -628,13 +766,24 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
         for lyr in range(Layers):
             outs_ref.append(
                 target_verify(
-                    q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                    ssm_states=state_ref[lyr], cache_indices=idx_buf,
-                    correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=A_log[lyr],
+                    dt_bias=dt_bias[lyr],
+                    ssm_states=state_ref[lyr],
+                    cache_indices=idx_buf,
+                    correction=corr_ref[lyr],
+                    key=key_ref[lyr],
+                    decay=dec_ref[lyr],
                     lower_bound=lower_bound,
                 )
             )
-        commit(state_ref, corr_ref, key_ref, dec_ref, active_idx, accepts, tracks, t_steps)
+        commit(
+            state_ref, corr_ref, key_ref, dec_ref, active_idx, accepts, tracks, t_steps
+        )
         from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
             fused_conv_window_scatter_with_mask,
         )
@@ -645,9 +794,14 @@ def test_win_a2_cuda_graph_capture_and_replay(monkeypatch):
         torch.cuda.synchronize()
         for lyr in range(Layers):
             diff = (
-                graph_outs[lyr][:, : orig_bs * T].float()
-                - outs_ref[lyr][:, : orig_bs * T].float()
-            ).abs().max().item()
+                (
+                    graph_outs[lyr][:, : orig_bs * T].float()
+                    - outs_ref[lyr][:, : orig_bs * T].float()
+                )
+                .abs()
+                .max()
+                .item()
+            )
             assert diff <= 1e-3, f"graph step={step_idx} lyr={lyr} out diff={diff}"
 
     # Final full wait (flushes lazy SSM + waits async conv rollback)
@@ -679,9 +833,13 @@ def test_win_a2_cold_start_and_long_ring_lengths(T, monkeypatch):
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
     # Start strictly from zero state to exercise cold-start precision
-    state_ref = torch.zeros((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+    state_ref = torch.zeros(
+        (Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device
+    )
     state_lazy = torch.zeros_like(state_ref)
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
     corr_lazy = torch.zeros_like(corr_ref)
     key_lazy, dec_lazy = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
@@ -692,7 +850,9 @@ def test_win_a2_cold_start_and_long_ring_lengths(T, monkeypatch):
     indices[-1] = -1  # pad slot
 
     for step_idx in range(3):
-        q, k, v, a, b = _make_verify_inputs(B, T, H, device, seed=950 + T * 10 + step_idx)
+        q, k, v, a, b = _make_verify_inputs(
+            B, T, H, device, seed=950 + T * 10 + step_idx
+        )
         # Cover every accept length from 1 up to T (exercises both <=5 TC-fold and 6..8 Phase 0)
         accepts = torch.tensor(
             [min(T, (i % T) + 1) for i in range(B - 1)] + [1],
@@ -711,9 +871,18 @@ def test_win_a2_cold_start_and_long_ring_lengths(T, monkeypatch):
         for lyr in range(Layers):
             outs_ref.append(
                 target_verify(
-                    q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                    ssm_states=state_ref[lyr], cache_indices=indices,
-                    correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=A_log[lyr],
+                    dt_bias=dt_bias[lyr],
+                    ssm_states=state_ref[lyr],
+                    cache_indices=indices,
+                    correction=corr_ref[lyr],
+                    key=key_ref[lyr],
+                    decay=dec_ref[lyr],
                     lower_bound=lower_bound,
                 )
             )
@@ -725,25 +894,44 @@ def test_win_a2_cold_start_and_long_ring_lengths(T, monkeypatch):
         for lyr in range(Layers):
             outs_lazy.append(
                 target_verify(
-                    q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                    ssm_states=state_lazy[lyr], cache_indices=indices,
-                    correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=A_log[lyr],
+                    dt_bias=dt_bias[lyr],
+                    ssm_states=state_lazy[lyr],
+                    cache_indices=indices,
+                    correction=corr_lazy[lyr],
+                    key=key_lazy[lyr],
+                    decay=dec_lazy[lyr],
                     lower_bound=lower_bound,
                 )
             )
         assert get_lazy_verify_call_count(device) == before_cnt + Layers
         record_pending_lazy_commit(
-            temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-            indices=indices, accepts=accepts, tracks=tracks, steps=t_steps,
+            temporal=state_lazy,
+            correction=corr_lazy,
+            normkey=key_lazy,
+            decay=dec_lazy,
+            indices=indices,
+            accepts=accepts,
+            tracks=tracks,
+            steps=t_steps,
         )
 
         torch.cuda.synchronize()
         for lyr in range(Layers):
-            torch.testing.assert_close(outs_lazy[lyr].float(), outs_ref[lyr].float(), rtol=1e-2, atol=1e-3)
+            torch.testing.assert_close(
+                outs_lazy[lyr].float(), outs_ref[lyr].float(), rtol=1e-2, atol=1e-3
+            )
 
     flush_pending_kda_commit(device)
     torch.cuda.synchronize()
-    torch.testing.assert_close(state_lazy.float(), state_ref.float(), rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(
+        state_lazy.float(), state_ref.float(), rtol=1e-2, atol=1e-3
+    )
 
 
 def test_win_a2_min_bs_threshold_gating(monkeypatch):
@@ -765,7 +953,10 @@ def test_win_a2_min_bs_threshold_gating(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
     corr = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
     key, dec = torch.zeros_like(corr), torch.zeros_like(corr)
     get_or_create_lazy_commit_table(state, num_slots=Slots, reset=True)
@@ -777,9 +968,18 @@ def test_win_a2_min_bs_threshold_gating(monkeypatch):
         before = get_lazy_verify_call_count(device)
         for lyr in range(Layers):
             target_verify(
-                q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state[lyr], cache_indices=idx,
-                correction=corr[lyr], key=key[lyr], decay=dec[lyr],
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state[lyr],
+                cache_indices=idx,
+                correction=corr[lyr],
+                key=key[lyr],
+                decay=dec[lyr],
                 lower_bound=lower_bound,
             )
         expected_delta = Layers if expect_lazy else 0
@@ -817,11 +1017,16 @@ def test_win_a2_dynamic_bs_transitions_and_padded_batch(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
     conv_init = torch.randn((Layers, Slots, 3, D), dtype=torch.bfloat16, device=device)
 
     state_ref, state_lazy = state_init.clone(), state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
     corr_lazy, key_lazy, dec_lazy = (
         torch.zeros_like(corr_ref),
@@ -845,25 +1050,33 @@ def test_win_a2_dynamic_bs_transitions_and_padded_batch(monkeypatch):
 
     # Sequence of (padded_bs, active_bs, expect_lazy)
     schedule = [
-        (32, 32, True),   # Step 0: full lazy
+        (32, 32, True),  # Step 0: full lazy
         (16, 16, False),  # Step 1: flush + non-lazy eager
-        (32, 20, True),   # Step 2: padded=32 / original=20 (active < 24, padded >= 24)
-        (32, 32, True),   # Step 3: consume Step 2's 20 pending commits
+        (32, 20, True),  # Step 2: padded=32 / original=20 (active < 24, padded >= 24)
+        (32, 32, True),  # Step 3: consume Step 2's 20 pending commits
     ]
 
     for step_idx, (padded_bs, active_bs, expect_lazy) in enumerate(schedule):
-        q, k, v, a, b = _make_verify_inputs(padded_bs, T, H, device, seed=1250 + step_idx)
+        q, k, v, a, b = _make_verify_inputs(
+            padded_bs, T, H, device, seed=1250 + step_idx
+        )
         idx_full = torch.full((padded_bs,), -1, dtype=torch.int32, device=device)
-        idx_full[:active_bs] = torch.arange(1, active_bs + 1, dtype=torch.int32, device=device)
+        idx_full[:active_bs] = torch.arange(
+            1, active_bs + 1, dtype=torch.int32, device=device
+        )
         idx_active = idx_full[:active_bs]
-        accepts = torch.randint(1, T + 1, (active_bs,), dtype=torch.int32, device=device)
+        accepts = torch.randint(
+            1, T + 1, (active_bs,), dtype=torch.int32, device=device
+        )
         last_step = accepts - 1
         tracks = torch.full((active_bs,), -1, dtype=torch.int32, device=device)
         t_steps = torch.full((active_bs,), -1, dtype=torch.int32, device=device)
         tracks[step_idx] = 64 + step_idx
         t_steps[step_idx] = min(1, int(accepts[step_idx].item()) - 1)
 
-        inter_data = torch.randn((Layers, 33, T, 3, D), dtype=torch.bfloat16, device=device)
+        inter_data = torch.randn(
+            (Layers, 33, T, 3, D), dtype=torch.bfloat16, device=device
+        )
         inter_ref.copy_(inter_data)
         inter_lazy.copy_(inter_data)
 
@@ -871,14 +1084,25 @@ def test_win_a2_dynamic_bs_transitions_and_padded_batch(monkeypatch):
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
         outs_ref = [
             target_verify(
-                q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_ref[lyr], cache_indices=idx_full,
-                correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_ref[lyr],
+                cache_indices=idx_full,
+                correction=corr_ref[lyr],
+                key=key_ref[lyr],
+                decay=dec_ref[lyr],
                 lower_bound=lower_bound,
             )
             for lyr in range(Layers)
         ]
-        commit(state_ref, corr_ref, key_ref, dec_ref, idx_active, accepts, tracks, t_steps)
+        commit(
+            state_ref, corr_ref, key_ref, dec_ref, idx_active, accepts, tracks, t_steps
+        )
         fused_conv_window_scatter_with_mask(conv_ref, inter_ref, idx_active, last_step)
         fused_conv_window_scatter_with_mask(conv_ref, inter_ref, tracks, t_steps)
 
@@ -888,9 +1112,18 @@ def test_win_a2_dynamic_bs_transitions_and_padded_batch(monkeypatch):
         before_cnt = get_lazy_verify_call_count(device)
         outs_lazy = [
             target_verify(
-                q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_lazy[lyr], cache_indices=idx_full,
-                correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_lazy[lyr],
+                cache_indices=idx_full,
+                correction=corr_lazy[lyr],
+                key=key_lazy[lyr],
+                decay=dec_lazy[lyr],
                 lower_bound=lower_bound,
             )
             for lyr in range(Layers)
@@ -914,10 +1147,17 @@ def test_win_a2_dynamic_bs_transitions_and_padded_batch(monkeypatch):
         torch.cuda.synchronize()
         for lyr in range(Layers):
             diff = (
-                outs_lazy[lyr][:, : active_bs * T].float()
-                - outs_ref[lyr][:, : active_bs * T].float()
-            ).abs().max().item()
-            assert diff <= 1e-3, f"step={step_idx} padded={padded_bs} active={active_bs} diff={diff}"
+                (
+                    outs_lazy[lyr][:, : active_bs * T].float()
+                    - outs_ref[lyr][:, : active_bs * T].float()
+                )
+                .abs()
+                .max()
+                .item()
+            )
+            assert diff <= 1e-3, (
+                f"step={step_idx} padded={padded_bs} active={active_bs} diff={diff}"
+            )
 
     wait_pending_kda_commit(device, flush_lazy=True)
     torch.cuda.synchronize()
@@ -949,10 +1189,15 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
 
     state_lazy = state_init.clone()
-    corr_lazy = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_lazy = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_lazy, dec_lazy = torch.zeros_like(corr_lazy), torch.zeros_like(corr_lazy)
     tbl = get_or_create_lazy_commit_table(state_lazy, num_slots=Slots, reset=True)
     reset_lazy_verify_call_count(device)
@@ -976,9 +1221,18 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_ref[lyr], cache_indices=idx0,
-            correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_ref[lyr],
+            cache_indices=idx0,
+            correction=corr_ref[lyr],
+            key=key_ref[lyr],
+            decay=dec_ref[lyr],
             lower_bound=lower_bound,
         )
     commit(state_ref, corr_ref, key_ref, dec_ref, idx0, acc0, tr0, st0)
@@ -986,15 +1240,30 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx0,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx0,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
     assert get_lazy_verify_call_count(device) == Layers
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx0, accepts=acc0, tracks=tr0, steps=st0,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx0,
+        accepts=acc0,
+        tracks=tr0,
+        steps=st0,
     )
     assert has_pending_lazy_commit(device)
     assert int(tbl.pending_accept[s_A].item()) == int(acc0[s_A - 1].item())
@@ -1013,15 +1282,25 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     assert int(tbl.pending_track[t_slot].item()) == -1
     # Verify remaining active slots kept their pending_accept intact.
     for other_slot in (1, 2, 4, B):
-        assert int(tbl.pending_accept[other_slot].item()) == int(acc0[other_slot - 1].item())
+        assert int(tbl.pending_accept[other_slot].item()) == int(
+            acc0[other_slot - 1].item()
+        )
     # Verify s_A and t_slot were committed BEFORE overwrite.
-    assert (state_lazy[:, s_A].float() - state_ref[:, s_A].float()).abs().max().item() <= 1e-3
-    assert (state_lazy[:, t_slot].float() - state_ref[:, t_slot].float()).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, s_A].float() - state_ref[:, s_A].float()
+    ).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, t_slot].float() - state_ref[:, t_slot].float()
+    ).abs().max().item() <= 1e-3
 
     # Request B now stores its own prefix-cache checkpoint in reused track slot t_slot,
     # and Request C reuses slot s_A with freshly initialized state init_C.
-    sentinel_B = torch.randn((Layers, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.3
-    init_C = torch.randn((Layers, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.25
+    sentinel_B = (
+        torch.randn((Layers, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.3
+    )
+    init_C = (
+        torch.randn((Layers, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.25
+    )
     state_lazy[:, t_slot].copy_(sentinel_B)
     state_lazy[:, s_A].copy_(init_C)
     state_ref[:, t_slot].copy_(sentinel_B)
@@ -1033,9 +1312,18 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
     outs_ref = [
         target_verify(
-            q=q1, k=k1, v=v1, a=a1, b=b1, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_ref[lyr], cache_indices=idx0,
-            correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+            q=q1,
+            k=k1,
+            v=v1,
+            a=a1,
+            b=b1,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_ref[lyr],
+            cache_indices=idx0,
+            correction=corr_ref[lyr],
+            key=key_ref[lyr],
+            decay=dec_ref[lyr],
             lower_bound=lower_bound,
         )
         for lyr in range(Layers)
@@ -1045,17 +1333,30 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     outs_lazy = [
         target_verify(
-            q=q1, k=k1, v=v1, a=a1, b=b1, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx0,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q1,
+            k=k1,
+            v=v1,
+            a=a1,
+            b=b1,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx0,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
         for lyr in range(Layers)
     ]
     assert get_lazy_verify_call_count(device) == 2 * Layers
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx0, accepts=acc1,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx0,
+        accepts=acc1,
     )
     flush_pending_kda_commit(device)
     torch.cuda.synchronize()
@@ -1064,8 +1365,12 @@ def test_win_a2_slot_free_and_track_slot_reuse_no_clobber(monkeypatch):
     # AND all 23 remaining active slots must match the clean 2-step unfused reference!
     assert torch.equal(state_lazy[:, t_slot], sentinel_B)
     for lyr in range(Layers):
-        assert (outs_lazy[lyr].float() - outs_ref[lyr].float()).abs().max().item() <= 1e-3
-    assert (state_lazy[:, 1 : B + 1].float() - state_ref[:, 1 : B + 1].float()).abs().max().item() <= 1e-3
+        assert (
+            outs_lazy[lyr].float() - outs_ref[lyr].float()
+        ).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, 1 : B + 1].float() - state_ref[:, 1 : B + 1].float()
+    ).abs().max().item() <= 1e-3
 
 
 def test_win_a2_selective_flush_track_target_only_and_rollback(monkeypatch):
@@ -1090,10 +1395,15 @@ def test_win_a2_selective_flush_track_target_only_and_rollback(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
 
     state_lazy = state_init.clone()
-    corr_lazy = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_lazy = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_lazy, dec_lazy = torch.zeros_like(corr_lazy), torch.zeros_like(corr_lazy)
     tbl = get_or_create_lazy_commit_table(state_lazy, num_slots=Slots, reset=True)
 
@@ -1112,9 +1422,18 @@ def test_win_a2_selective_flush_track_target_only_and_rollback(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_ref[lyr], cache_indices=idx0,
-            correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_ref[lyr],
+            cache_indices=idx0,
+            correction=corr_ref[lyr],
+            key=key_ref[lyr],
+            decay=dec_ref[lyr],
             lower_bound=lower_bound,
         )
     commit(state_ref, corr_ref, key_ref, dec_ref, idx0, acc0, tr0, st0)
@@ -1122,36 +1441,61 @@ def test_win_a2_selective_flush_track_target_only_and_rollback(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx0,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx0,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=lower_bound,
         )
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx0, accepts=acc0, tracks=tr0, steps=st0,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx0,
+        accepts=acc0,
+        tracks=tr0,
+        steps=st0,
     )
 
     # Pass ONLY [t_slot] (NOT s_A!) -> kernel must detect pending_track[s_A] == t_slot
     # and flush s_A + write t_slot snapshot while leaving slot 1..4, 6..24 pending!
     _flush_pending_kda_for_slot_op(
-        device, temporal=state_lazy, slots=torch.tensor([t_slot], dtype=torch.int32, device=device)
+        device,
+        temporal=state_lazy,
+        slots=torch.tensor([t_slot], dtype=torch.int32, device=device),
     )
     torch.cuda.synchronize()
     assert has_pending_lazy_commit(device)
     assert int(tbl.pending_accept[s_A].item()) == 0
     assert int(tbl.pending_track[s_A].item()) == -1
     assert int(tbl.pending_accept[1].item()) == int(acc0[0].item())
-    assert (state_lazy[:, s_A].float() - state_ref[:, s_A].float()).abs().max().item() <= 1e-3
-    assert (state_lazy[:, t_slot].float() - state_ref[:, t_slot].float()).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, s_A].float() - state_ref[:, s_A].float()
+    ).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, t_slot].float() - state_ref[:, t_slot].float()
+    ).abs().max().item() <= 1e-3
 
     # Rollback switch SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH=0 flushes everything immediately.
     monkeypatch.setenv("SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH", "0")
     _flush_pending_kda_for_slot_op(
-        device, temporal=state_lazy, slots=torch.tensor([1], dtype=torch.int32, device=device)
+        device,
+        temporal=state_lazy,
+        slots=torch.tensor([1], dtype=torch.int32, device=device),
     )
     assert not has_pending_lazy_commit(device)
-    assert (state_lazy[:, 1 : B + 1].float() - state_ref[:, 1 : B + 1].float()).abs().max().item() <= 1e-3
+    assert (
+        state_lazy[:, 1 : B + 1].float() - state_ref[:, 1 : B + 1].float()
+    ).abs().max().item() <= 1e-3
     flush_pending_kda_commit(device)
 
 
@@ -1180,8 +1524,13 @@ def test_win_a2_selective_flush_bool_mask_and_empty_event_safety(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_lazy = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
-    corr_lazy = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    state_lazy = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
+    corr_lazy = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_lazy, dec_lazy = torch.zeros_like(corr_lazy), torch.zeros_like(corr_lazy)
     tbl = get_or_create_lazy_commit_table(state_lazy, num_slots=Slots, reset=True)
 
@@ -1190,14 +1539,27 @@ def test_win_a2_selective_flush_bool_mask_and_empty_event_safety(monkeypatch):
     q0, k0, v0, a0, b0 = _make_verify_inputs(B, T, H, device, seed=1456)
     for lyr in range(Layers):
         target_verify(
-            q=q0, k=k0, v=v0, a=a0, b=b0, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-            ssm_states=state_lazy[lyr], cache_indices=idx0,
-            correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+            q=q0,
+            k=k0,
+            v=v0,
+            a=a0,
+            b=b0,
+            A_log=A_log[lyr],
+            dt_bias=dt_bias[lyr],
+            ssm_states=state_lazy[lyr],
+            cache_indices=idx0,
+            correction=corr_lazy[lyr],
+            key=key_lazy[lyr],
+            decay=dec_lazy[lyr],
             lower_bound=-5.0,
         )
     record_pending_lazy_commit(
-        temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-        indices=idx0, accepts=acc0,
+        temporal=state_lazy,
+        correction=corr_lazy,
+        normkey=key_lazy,
+        decay=dec_lazy,
+        indices=idx0,
+        accepts=acc0,
     )
 
     # (1) Passing a torch.bool mask must NOT cast to [0, 1] and miss slot 5 -> must fall back to full flush.
@@ -1249,11 +1611,16 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
     conv_init = torch.randn((Layers, Slots, 3, D), dtype=torch.bfloat16, device=device)
 
     state_ref, state_lazy = state_init.clone(), state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
     corr_lazy, key_lazy, dec_lazy = (
         torch.zeros_like(corr_ref),
@@ -1261,7 +1628,9 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
         torch.zeros_like(corr_ref),
     )
     conv_lazy = conv_init.clone()
-    inter_lazy = torch.zeros((Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device)
+    inter_lazy = torch.zeros(
+        (Layers, B + 1, T, 3, D), dtype=torch.bfloat16, device=device
+    )
     spec_lazy = _MockSpecState(
         conv=[conv_lazy],
         temporal=state_lazy,
@@ -1286,9 +1655,18 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
         outs_ref = [
             target_verify(
-                q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_ref[lyr], cache_indices=indices,
-                correction=corr_ref[lyr], key=key_ref[lyr], decay=dec_ref[lyr],
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_ref[lyr],
+                cache_indices=indices,
+                correction=corr_ref[lyr],
+                key=key_ref[lyr],
+                decay=dec_ref[lyr],
                 lower_bound=lower_bound,
             )
             for lyr in range(Layers)
@@ -1298,9 +1676,18 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
         outs_lazy = [
             target_verify(
-                q=q, k=k, v=v, a=a, b=b, A_log=A_log[lyr], dt_bias=dt_bias[lyr],
-                ssm_states=state_lazy[lyr], cache_indices=indices,
-                correction=corr_lazy[lyr], key=key_lazy[lyr], decay=dec_lazy[lyr],
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=A_log[lyr],
+                dt_bias=dt_bias[lyr],
+                ssm_states=state_lazy[lyr],
+                cache_indices=indices,
+                correction=corr_lazy[lyr],
+                key=key_lazy[lyr],
+                decay=dec_lazy[lyr],
                 lower_bound=lower_bound,
             )
             for lyr in range(Layers)
@@ -1320,16 +1707,29 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
 
         torch.cuda.synchronize()
         for lyr in range(Layers):
-            assert (outs_lazy[lyr].float() - outs_ref[lyr].float()).abs().max().item() <= 1e-3
+            assert (
+                outs_lazy[lyr].float() - outs_ref[lyr].float()
+            ).abs().max().item() <= 1e-3
 
     # Part 2: B2 fail-fast guard — layer 0 runs lazy verify while gen g-1 is pending,
     # then attempting flush_pending_kda_commit OR layer-1 non-lazy fallback MUST raise RuntimeError!
-    q_next, k_next, v_next, a_next, b_next = _make_verify_inputs(B, T, H, device, seed=1499)
+    q_next, k_next, v_next, a_next, b_next = _make_verify_inputs(
+        B, T, H, device, seed=1499
+    )
     monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
     target_verify(
-        q=q_next, k=k_next, v=v_next, a=a_next, b=b_next, A_log=A_log[0], dt_bias=dt_bias[0],
-        ssm_states=state_lazy[0], cache_indices=indices,
-        correction=corr_lazy[0], key=key_lazy[0], decay=dec_lazy[0],
+        q=q_next,
+        k=k_next,
+        v=v_next,
+        a=a_next,
+        b=b_next,
+        A_log=A_log[0],
+        dt_bias=dt_bias[0],
+        ssm_states=state_lazy[0],
+        cache_indices=indices,
+        correction=corr_lazy[0],
+        key=key_lazy[0],
+        decay=dec_lazy[0],
         lower_bound=lower_bound,
     )
     assert is_lazy_verify_ring_mutated(device, temporal=state_lazy) is True
@@ -1339,9 +1739,18 @@ def test_win_a2_direct_api_b2_generation_safety(monkeypatch):
     q_s, k_s, v_s, a_s, b_s = _make_verify_inputs(16, T, H, device, seed=1500)
     with pytest.raises(RuntimeError, match="mid-verify|mutated"):
         target_verify(
-            q=q_s, k=k_s, v=v_s, a=a_s, b=b_s, A_log=A_log[1], dt_bias=dt_bias[1],
-            ssm_states=state_lazy[1], cache_indices=indices[:16],
-            correction=corr_lazy[1], key=key_lazy[1], decay=dec_lazy[1],
+            q=q_s,
+            k=k_s,
+            v=v_s,
+            a=a_s,
+            b=b_s,
+            A_log=A_log[1],
+            dt_bias=dt_bias[1],
+            ssm_states=state_lazy[1],
+            cache_indices=indices[:16],
+            correction=corr_lazy[1],
+            key=key_lazy[1],
+            decay=dec_lazy[1],
             lower_bound=lower_bound,
         )
     # Reset table and verify final reference check via clean flush on a fresh step
@@ -1363,8 +1772,8 @@ def _ref_commit_batched_fp32(
     max_n = int(accepts.max().item())
     for t in range(max_n):
         active = (accepts > t).view(1, -1, 1, 1, 1)
-        d_t = decay[:, idx, :, t, :].unsqueeze(-2)       # [L, B, H, 1, 128]
-        k_t = key[:, idx, :, t, :].unsqueeze(-2)         # [L, B, H, 1, 128]
+        d_t = decay[:, idx, :, t, :].unsqueeze(-2)  # [L, B, H, 1, 128]
+        k_t = key[:, idx, :, t, :].unsqueeze(-2)  # [L, B, H, 1, 128]
         u_t = correction[:, idx, :, t, :].unsqueeze(-1)  # [L, B, H, 128, 1]
         h_next = h * d_t + u_t * k_t
         h = torch.where(active, h_next, h)
@@ -1390,10 +1799,15 @@ def test_win_a2_long_horizon_1000_step_drift(monkeypatch):
 
     A_log = torch.randn((Layers, H), dtype=torch.float32, device=device) * 0.2
     dt_bias = torch.randn((Layers, H, 128), dtype=torch.float32, device=device) * 0.2
-    state_init = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.2
+    state_init = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
 
     state_ref = state_init.clone()
-    corr_ref = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    corr_ref = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_ref, dec_ref = torch.zeros_like(corr_ref), torch.zeros_like(corr_ref)
 
     state_lazy = state_init.clone()
@@ -1410,29 +1824,55 @@ def test_win_a2_long_horizon_1000_step_drift(monkeypatch):
     last_out_lazy = None
     for step_idx in range(num_steps):
         q, k, v, a, b = _make_verify_inputs(B, T, H, device, seed=3000 + step_idx)
-        accepts = torch.randint(1, T + 1, (B,), dtype=torch.int32, device=device, generator=accept_gen)
+        accepts = torch.randint(
+            1, T + 1, (B,), dtype=torch.int32, device=device, generator=accept_gen
+        )
 
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "0")
         last_out_ref = target_verify(
-            q=q, k=k, v=v, a=a, b=b, A_log=A_log[0], dt_bias=dt_bias[0],
-            ssm_states=state_ref[0], cache_indices=indices,
-            correction=corr_ref[0], key=key_ref[0], decay=dec_ref[0],
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log[0],
+            dt_bias=dt_bias[0],
+            ssm_states=state_ref[0],
+            cache_indices=indices,
+            correction=corr_ref[0],
+            key=key_ref[0],
+            decay=dec_ref[0],
             lower_bound=lower_bound,
             fast_bf16=False,
         )
-        _ref_commit_batched_fp32(state_ref, corr_ref, key_ref, dec_ref, indices, accepts)
+        _ref_commit_batched_fp32(
+            state_ref, corr_ref, key_ref, dec_ref, indices, accepts
+        )
 
         monkeypatch.setenv("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT", "1")
         last_out_lazy = target_verify(
-            q=q, k=k, v=v, a=a, b=b, A_log=A_log[0], dt_bias=dt_bias[0],
-            ssm_states=state_lazy[0], cache_indices=indices,
-            correction=corr_lazy[0], key=key_lazy[0], decay=dec_lazy[0],
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log[0],
+            dt_bias=dt_bias[0],
+            ssm_states=state_lazy[0],
+            cache_indices=indices,
+            correction=corr_lazy[0],
+            key=key_lazy[0],
+            decay=dec_lazy[0],
             lower_bound=lower_bound,
             fast_bf16=False,
         )
         record_pending_lazy_commit(
-            temporal=state_lazy, correction=corr_lazy, normkey=key_lazy, decay=dec_lazy,
-            indices=indices, accepts=accepts,
+            temporal=state_lazy,
+            correction=corr_lazy,
+            normkey=key_lazy,
+            decay=dec_lazy,
+            indices=indices,
+            accepts=accepts,
         )
 
     assert get_lazy_verify_call_count(device) == num_steps
@@ -1464,7 +1904,7 @@ def test_win_a2_long_horizon_1000_step_drift(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Win B1: Zero-SMEM causal_conv1d_verify_ppu + sliding-window scratch dedup
+# Zero-SMEM causal_conv1d_verify_ppu + sliding-window scratch dedup
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("B,T", [(1, 5), (16, 3), (88, 5), (128, 4), (256, 6)])
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
@@ -1580,15 +2020,23 @@ def test_win_b1_conv1d_verify_vs_triton(B, T, weight_dtype):
     torch.testing.assert_close(
         y_ppu[valid_tok], y_fp32[valid_tok], rtol=1e-2, atol=1e-3
     )
-    mean_diff_fp32 = (y_ppu[valid_tok].float() - y_fp32[valid_tok].float()).abs().mean().item()
-    assert mean_diff_fp32 <= 1e-5, f"B={B} T={T} w={weight_dtype} mean_diff_vs_fp32={mean_diff_fp32}"
+    mean_diff_fp32 = (
+        (y_ppu[valid_tok].float() - y_fp32[valid_tok].float()).abs().mean().item()
+    )
+    assert mean_diff_fp32 <= 1e-5, (
+        f"B={B} T={T} w={weight_dtype} mean_diff_vs_fp32={mean_diff_fp32}"
+    )
 
     if weight_dtype == torch.float32:
         torch.testing.assert_close(
             y_ppu[valid_tok], y_ref[valid_tok], rtol=1e-2, atol=1e-3
         )
-        mean_diff_triton = (y_ppu[valid_tok].float() - y_ref[valid_tok].float()).abs().mean().item()
-        assert mean_diff_triton <= 1e-5, f"B={B} T={T} mean_diff_vs_triton={mean_diff_triton}"
+        mean_diff_triton = (
+            (y_ppu[valid_tok].float() - y_ref[valid_tok].float()).abs().mean().item()
+        )
+        assert mean_diff_triton <= 1e-5, (
+            f"B={B} T={T} mean_diff_vs_triton={mean_diff_triton}"
+        )
 
     # Check pad row output is exactly zero
     if B >= 4:
@@ -1600,7 +2048,9 @@ def test_win_b1_conv1d_verify_vs_triton(B, T, weight_dtype):
 
 def test_win_b1_conv1d_verify_dense_and_update_state():
     from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
-    from sglang.kernels.ops.mamba.causal_conv1d_verify_ppu import causal_conv1d_verify_ppu
+    from sglang.kernels.ops.mamba.causal_conv1d_verify_ppu import (
+        causal_conv1d_verify_ppu,
+    )
 
     torch.manual_seed(909)
     device = torch.device("cuda:0")
@@ -1689,8 +2139,13 @@ def test_win_a2_commit_m2b_last_lazy_none_with_captured_graph(monkeypatch):
     device = torch.device("cuda:0")
     Layers, Slots, H, T, L, D = 2, 64, 12, 5, 5, 128
 
-    state_lazy = torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device) * 0.1
-    corr_lazy = torch.zeros((Layers, Slots, H, L, 128), dtype=torch.float32, device=device)
+    state_lazy = (
+        torch.randn((Layers, Slots, H, 128, 128), dtype=torch.bfloat16, device=device)
+        * 0.1
+    )
+    corr_lazy = torch.zeros(
+        (Layers, Slots, H, L, 128), dtype=torch.float32, device=device
+    )
     key_lazy, dec_lazy = torch.zeros_like(corr_lazy), torch.zeros_like(corr_lazy)
     conv_lazy = torch.zeros((Layers, Slots, 3, D), dtype=torch.bfloat16, device=device)
     inter_lazy = torch.zeros((Layers, 33, T, 3, D), dtype=torch.bfloat16, device=device)

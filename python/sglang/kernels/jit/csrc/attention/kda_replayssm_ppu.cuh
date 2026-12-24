@@ -284,8 +284,8 @@ SGL_DEVICE void st_f4_cs(void* ptr, float4 v) {
 #endif
 }
 
-SGL_DEVICE void mma_m16n8k16_bf16f32(
-    float4& d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+SGL_DEVICE void
+mma_m16n8k16_bf16f32(float4& d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -350,8 +350,7 @@ SGL_DEVICE BF16 pack_u_split_elem(const float* sm_u_tmp, int local_row, int p_id
 
 SGL_DEVICE uint32_t pack_u_split_pair(const float* sm_u_tmp, int local_row, int p0, int prev_n) {
   const auto pair = __halves2bfloat162(
-      pack_u_split_elem(sm_u_tmp, local_row, p0, prev_n),
-      pack_u_split_elem(sm_u_tmp, local_row, p0 + 1, prev_n));
+      pack_u_split_elem(sm_u_tmp, local_row, p0, prev_n), pack_u_split_elem(sm_u_tmp, local_row, p0 + 1, prev_n));
   return *reinterpret_cast<const uint32_t*>(&pair);
 }
 
@@ -783,14 +782,12 @@ __global__ __launch_bounds__(128) void verify_tc_wy_kernel(Verify<BF16> p) {
   if constexpr (kLazyCommit) {
     if (hw < kT) {
       st_f4_cs(
-          p.key + ring_base + int64_t(hw) * kD + col8,
-          *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_k[hw][col8]));
+          p.key + ring_base + int64_t(hw) * kD + col8, *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_k[hw][col8]));
       st_f4_cs(
           p.key + ring_base + int64_t(hw) * kD + col8 + 4,
           *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_k[hw][col8 + 4]));
       st_f4_cs(
-          p.decay + ring_base + int64_t(hw) * kD + col8,
-          *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_d[hw][col8]));
+          p.decay + ring_base + int64_t(hw) * kD + col8, *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_d[hw][col8]));
       st_f4_cs(
           p.decay + ring_base + int64_t(hw) * kD + col8 + 4,
           *reinterpret_cast<const float4*>(&sm.wy.u.p1.sm_d[hw][col8 + 4]));
@@ -862,8 +859,8 @@ __global__ __launch_bounds__(128) void verify_tc_wy_kernel(Verify<BF16> p) {
       const float2 d2 = *reinterpret_cast<const float2*>(&sm.wy.u.p1.sm_d[step][j2]);
       P.x *= d2.x;
       P.y *= d2.y;
-      const float2 x2 = *reinterpret_cast<const float2*>(
-          is_q ? &sm.wy.u.p1.sm_q[step][j2] : &sm.wy.u.p1.sm_k[step][j2]);
+      const float2 x2 =
+          *reinterpret_cast<const float2*>(is_q ? &sm.wy.u.p1.sm_q[step][j2] : &sm.wy.u.p1.sm_k[step][j2]);
       const float vx = x2.x * P.x;
       const float vy = x2.y * P.y;
       const BF16 hx = __float2bfloat16_rn(vx);
@@ -872,8 +869,7 @@ __global__ __launch_bounds__(128) void verify_tc_wy_kernel(Verify<BF16> p) {
       hi_r[step] = *reinterpret_cast<const uint32_t*>(&ph);
       if constexpr (kSplitBF16) {
         const auto pl = __halves2bfloat162(
-            __float2bfloat16_rn(vx - __bfloat162float(hx)),
-            __float2bfloat16_rn(vy - __bfloat162float(hy)));
+            __float2bfloat16_rn(vx - __bfloat162float(hx)), __float2bfloat16_rn(vy - __bfloat162float(hy)));
         lo_r[step] = *reinterpret_cast<const uint32_t*>(&pl);
       }
     }
@@ -894,7 +890,7 @@ __global__ __launch_bounds__(128) void verify_tc_wy_kernel(Verify<BF16> p) {
   constexpr int kSrcCount = (kT + 1) / 2;
   const float* old_u_ring = p.correction + ring_base;
   const float* old_d_ptr = nullptr;
-  const BF16 (*old_k_pack_ptr)[16] = nullptr;
+  const BF16(*old_k_pack_ptr)[16] = nullptr;
   if constexpr (kLazyCommit) {
     old_d_ptr = sm.wy.lazy3.old_d;
     old_k_pack_ptr = sm.wy.lazy3.old_k_pack;
@@ -1708,13 +1704,10 @@ __global__ __launch_bounds__(128) void flush_compact_commit_kernel(
 }
 
 inline int commit_max_ctas_from_env() {
-  static const int max_ctas = []() -> int {
-    const char* raw = std::getenv("SGLANG_SAIL_KDA_COMMIT_MAX_CTAS");
-    if (raw == nullptr || raw[0] == '\0') return 0;
-    const int val = std::atoi(raw);
-    return val > 0 ? val : 0;
-  }();
-  return max_ctas;
+  const char* raw = std::getenv("SGLANG_SAIL_KDA_COMMIT_MAX_CTAS");
+  if (raw == nullptr || raw[0] == '\0') return 0;
+  const int val = std::atoi(raw);
+  return val > 0 ? val : 0;
 }
 
 // Separate fallback kernel for L > kCommitMaxFold so its control flow never
@@ -1825,8 +1818,9 @@ void replay_verify_impl(
   TensorMatcher({S, H, L, 128}).with_dtype<float>().with_device(device).verify(correction).verify(key).verify(decay);
   TensorMatcher({1, N, H, 128}).with_dtype<bf16_t>().with_device(device).verify(out);
   const bool lazy_commit = (pending_accept != nullptr);
-  CHECK_HOST((pending_accept == nullptr) == (pending_track == nullptr) &&
-             (pending_accept == nullptr) == (pending_track_step == nullptr))
+  CHECK_HOST(
+      (pending_accept == nullptr) == (pending_track == nullptr) &&
+      (pending_accept == nullptr) == (pending_track_step == nullptr))
       << "pending lazy-commit tables must all be provided together";
   if (lazy_commit) {
     TensorMatcher({S})
@@ -1864,13 +1858,10 @@ void replay_verify_impl(
     CHECK_HOST(reinterpret_cast<uintptr_t>(snapshots->data_ptr()) % state_alignment == 0)
         << "KDA snapshots must be aligned";
   }
-  const bool tc_wy_ok =
-      (snapshots == nullptr || snapshots->numel() == 0) &&
-      is_type<bf16_t>(state.dtype()) &&
-      (T >= 1 && T <= 8) &&
-      (reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0) &&
-      (reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0) &&
-      (reinterpret_cast<uintptr_t>(dt.data_ptr()) % 16 == 0);
+  const bool tc_wy_ok = (snapshots == nullptr || snapshots->numel() == 0) && is_type<bf16_t>(state.dtype()) &&
+                        (T >= 1 && T <= 8) && (reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(dt.data_ptr()) % 16 == 0);
   if (lazy_commit) {
     CHECK_HOST(tc_wy_ok) << "fused lazy-commit verify requires BF16 TC-WY path (1 <= T <= 8, 16B aligned)";
   }
@@ -1905,19 +1896,19 @@ void replay_verify_impl(
         float(lower)};
     const dim3 grid(static_cast<uint32_t>(B.unwrap() * H.unwrap()));
     const dim3 block(128);
-#define LAUNCH_WY_T(KT)                                                                                      \
-  case KT:                                                                                                   \
-    if (lazy_commit) {                                                                                       \
-      if (fast_bf16)                                                                                         \
-        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, false, true>, p);     \
-      else                                                                                                   \
-        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, true, true>, p);      \
-    } else {                                                                                                 \
-      if (fast_bf16)                                                                                         \
-        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, false, false>, p);    \
-      else                                                                                                   \
-        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, true, false>, p);     \
-    }                                                                                                        \
+#define LAUNCH_WY_T(KT)                                                                                   \
+  case KT:                                                                                                \
+    if (lazy_commit) {                                                                                    \
+      if (fast_bf16)                                                                                      \
+        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, false, true>, p);  \
+      else                                                                                                \
+        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, true, true>, p);   \
+    } else {                                                                                              \
+      if (fast_bf16)                                                                                      \
+        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, false, false>, p); \
+      else                                                                                                \
+        LaunchKernel(grid, block, device.unwrap())(replay_ppu::verify_tc_wy_kernel<KT, true, false>, p);  \
+    }                                                                                                     \
     return
     switch (T) {
       LAUNCH_WY_T(1);
@@ -2016,59 +2007,59 @@ void replay_commit_impl(
   const int max_ctas = replay_ppu::commit_max_ctas_from_env();
   const int total_bh2 = static_cast<int>(B.unwrap() * H.unwrap() * 2);
   const int total_tasks = total_bh2 * static_cast<int>(Layers.unwrap());
-#define COMMIT_LAUNCH(TY, TRACK, ALIGN16)                                                                          \
-  do {                                                                                                             \
-    if (use_fast && max_ctas > 0 && max_ctas < total_tasks) {                                                      \
-      LaunchKernel(dim3(static_cast<uint32_t>(max_ctas), 1u), dim3(128), device.unwrap())(                         \
-          replay_ppu::commit_kernel_persistent<TY, TRACK, ALIGN16>,                                                \
-          static_cast<TY*>(state.data_ptr()),                                                                      \
-          static_cast<const float*>(correction.data_ptr()),                                                        \
-          static_cast<const float*>(key.data_ptr()),                                                               \
-          static_cast<const float*>(decay.data_ptr()),                                                             \
-          static_cast<const int32_t*>(indices.data_ptr()),                                                         \
-          static_cast<const int32_t*>(accepts.data_ptr()),                                                         \
-          int(H.unwrap()),                                                                                         \
-          int(L.unwrap()),                                                                                         \
-          int(S.unwrap()),                                                                                         \
-          int64_t(state.stride(0)),                                                                                \
-          int64_t(correction.stride(0)),                                                                           \
-          ti,                                                                                                      \
-          ts,                                                                                                      \
-          total_bh2,                                                                                               \
-          total_tasks);                                                                                            \
-    } else {                                                                                                       \
-      LaunchKernel(dim3(static_cast<uint32_t>(total_bh2), static_cast<uint32_t>(Layers.unwrap())),                 \
-                   dim3(128), device.unwrap())(                                                                    \
-          use_fast ? replay_ppu::commit_kernel<TY, TRACK, ALIGN16>                                                 \
-                   : replay_ppu::commit_kernel_long<TY, TRACK, ALIGN16>,                                           \
-          static_cast<TY*>(state.data_ptr()),                                                                      \
-          static_cast<const float*>(correction.data_ptr()),                                                        \
-          static_cast<const float*>(key.data_ptr()),                                                               \
-          static_cast<const float*>(decay.data_ptr()),                                                             \
-          static_cast<const int32_t*>(indices.data_ptr()),                                                         \
-          static_cast<const int32_t*>(accepts.data_ptr()),                                                         \
-          int(H.unwrap()),                                                                                         \
-          int(L.unwrap()),                                                                                         \
-          int(S.unwrap()),                                                                                         \
-          int64_t(state.stride(0)),                                                                                \
-          int64_t(correction.stride(0)),                                                                           \
-          ti,                                                                                                      \
-          ts);                                                                                                     \
-    }                                                                                                              \
+#define COMMIT_LAUNCH(TY, TRACK, ALIGN16)                                                                              \
+  do {                                                                                                                 \
+    if (use_fast && max_ctas > 0 && max_ctas < total_tasks) {                                                          \
+      LaunchKernel(dim3(static_cast<uint32_t>(max_ctas), 1u), dim3(128), device.unwrap())(                             \
+          replay_ppu::commit_kernel_persistent<TY, TRACK, ALIGN16>,                                                    \
+          static_cast<TY*>(state.data_ptr()),                                                                          \
+          static_cast<const float*>(correction.data_ptr()),                                                            \
+          static_cast<const float*>(key.data_ptr()),                                                                   \
+          static_cast<const float*>(decay.data_ptr()),                                                                 \
+          static_cast<const int32_t*>(indices.data_ptr()),                                                             \
+          static_cast<const int32_t*>(accepts.data_ptr()),                                                             \
+          int(H.unwrap()),                                                                                             \
+          int(L.unwrap()),                                                                                             \
+          int(S.unwrap()),                                                                                             \
+          int64_t(state.stride(0)),                                                                                    \
+          int64_t(correction.stride(0)),                                                                               \
+          ti,                                                                                                          \
+          ts,                                                                                                          \
+          total_bh2,                                                                                                   \
+          total_tasks);                                                                                                \
+    } else {                                                                                                           \
+      LaunchKernel(                                                                                                    \
+          dim3(static_cast<uint32_t>(total_bh2), static_cast<uint32_t>(Layers.unwrap())), dim3(128), device.unwrap())( \
+          use_fast ? replay_ppu::commit_kernel<TY, TRACK, ALIGN16>                                                     \
+                   : replay_ppu::commit_kernel_long<TY, TRACK, ALIGN16>,                                               \
+          static_cast<TY*>(state.data_ptr()),                                                                          \
+          static_cast<const float*>(correction.data_ptr()),                                                            \
+          static_cast<const float*>(key.data_ptr()),                                                                   \
+          static_cast<const float*>(decay.data_ptr()),                                                                 \
+          static_cast<const int32_t*>(indices.data_ptr()),                                                             \
+          static_cast<const int32_t*>(accepts.data_ptr()),                                                             \
+          int(H.unwrap()),                                                                                             \
+          int(L.unwrap()),                                                                                             \
+          int(S.unwrap()),                                                                                             \
+          int64_t(state.stride(0)),                                                                                    \
+          int64_t(correction.stride(0)),                                                                               \
+          ti,                                                                                                          \
+          ts);                                                                                                         \
+    }                                                                                                                  \
   } while (0)
-#define COMMIT_DISPATCH(TY)               \
-  do {                                    \
-    if (has_track) {                      \
-      if (align16)                        \
-        COMMIT_LAUNCH(TY, true, true);    \
-      else                                \
-        COMMIT_LAUNCH(TY, true, false);   \
-    } else {                              \
-      if (align16)                        \
-        COMMIT_LAUNCH(TY, false, true);   \
-      else                                \
-        COMMIT_LAUNCH(TY, false, false);  \
-    }                                     \
+#define COMMIT_DISPATCH(TY)              \
+  do {                                   \
+    if (has_track) {                     \
+      if (align16)                       \
+        COMMIT_LAUNCH(TY, true, true);   \
+      else                               \
+        COMMIT_LAUNCH(TY, true, false);  \
+    } else {                             \
+      if (align16)                       \
+        COMMIT_LAUNCH(TY, false, true);  \
+      else                               \
+        COMMIT_LAUNCH(TY, false, false); \
+    }                                    \
   } while (0)
   if (is_type<bf16_t>(state.dtype()))
     COMMIT_DISPATCH(bf16_t);
@@ -2374,23 +2365,23 @@ void replay_flush_pending(
       (reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0) &&
       ((static_cast<uint64_t>(state.stride(0)) * (is_type<bf16_t>(state.dtype()) ? 2ull : 4ull)) % 16ull == 0ull);
   constexpr uint32_t kFlushCtas = 1024u;
-#define FLUSH_LAUNCH(TY, ALIGN16)                                                                  \
-  LaunchKernel(dim3(kFlushCtas), dim3(128u), device.unwrap())(                                     \
-      replay_ppu::flush_compact_commit_kernel<TY, ALIGN16>,                                        \
-      static_cast<TY*>(state.data_ptr()),                                                          \
-      static_cast<const float*>(correction.data_ptr()),                                            \
-      static_cast<const float*>(key.data_ptr()),                                                   \
-      static_cast<const float*>(decay.data_ptr()),                                                 \
-      static_cast<const int32_t*>(compact_slots.data_ptr()),                                       \
-      static_cast<const int32_t*>(compact_accepts.data_ptr()),                                     \
-      static_cast<const int32_t*>(compact_tracks.data_ptr()),                                      \
-      static_cast<const int32_t*>(compact_track_steps.data_ptr()),                                 \
-      static_cast<const int32_t*>(compact_count.data_ptr()),                                       \
-      static_cast<int>(Layers.unwrap()),                                                           \
-      static_cast<int>(H.unwrap()),                                                                \
-      static_cast<int>(L.unwrap()),                                                                \
-      static_cast<int>(S.unwrap()),                                                                \
-      int64_t(state.stride(0)),                                                                    \
+#define FLUSH_LAUNCH(TY, ALIGN16)                                  \
+  LaunchKernel(dim3(kFlushCtas), dim3(128u), device.unwrap())(     \
+      replay_ppu::flush_compact_commit_kernel<TY, ALIGN16>,        \
+      static_cast<TY*>(state.data_ptr()),                          \
+      static_cast<const float*>(correction.data_ptr()),            \
+      static_cast<const float*>(key.data_ptr()),                   \
+      static_cast<const float*>(decay.data_ptr()),                 \
+      static_cast<const int32_t*>(compact_slots.data_ptr()),       \
+      static_cast<const int32_t*>(compact_accepts.data_ptr()),     \
+      static_cast<const int32_t*>(compact_tracks.data_ptr()),      \
+      static_cast<const int32_t*>(compact_track_steps.data_ptr()), \
+      static_cast<const int32_t*>(compact_count.data_ptr()),       \
+      static_cast<int>(Layers.unwrap()),                           \
+      static_cast<int>(H.unwrap()),                                \
+      static_cast<int>(L.unwrap()),                                \
+      static_cast<int>(S.unwrap()),                                \
+      int64_t(state.stride(0)),                                    \
       int64_t(correction.stride(0)))
   if (is_type<bf16_t>(state.dtype())) {
     if (align16)
@@ -2476,23 +2467,23 @@ void replay_flush_pending_slots(
       (reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0) &&
       ((static_cast<uint64_t>(state.stride(0)) * (is_type<bf16_t>(state.dtype()) ? 2ull : 4ull)) % 16ull == 0ull);
   constexpr uint32_t kFlushCtas = 1024u;
-#define FLUSH_SEL_LAUNCH(TY, ALIGN16)                                                              \
-  LaunchKernel(dim3(kFlushCtas), dim3(128u), device.unwrap())(                                     \
-      replay_ppu::flush_compact_commit_kernel<TY, ALIGN16>,                                        \
-      static_cast<TY*>(state.data_ptr()),                                                          \
-      static_cast<const float*>(correction.data_ptr()),                                            \
-      static_cast<const float*>(key.data_ptr()),                                                   \
-      static_cast<const float*>(decay.data_ptr()),                                                 \
-      static_cast<const int32_t*>(compact_slots.data_ptr()),                                       \
-      static_cast<const int32_t*>(compact_accepts.data_ptr()),                                     \
-      static_cast<const int32_t*>(compact_tracks.data_ptr()),                                      \
-      static_cast<const int32_t*>(compact_track_steps.data_ptr()),                                 \
-      static_cast<const int32_t*>(compact_count.data_ptr()),                                       \
-      static_cast<int>(Layers.unwrap()),                                                           \
-      static_cast<int>(H.unwrap()),                                                                \
-      static_cast<int>(L.unwrap()),                                                                \
-      static_cast<int>(S.unwrap()),                                                                \
-      int64_t(state.stride(0)),                                                                    \
+#define FLUSH_SEL_LAUNCH(TY, ALIGN16)                              \
+  LaunchKernel(dim3(kFlushCtas), dim3(128u), device.unwrap())(     \
+      replay_ppu::flush_compact_commit_kernel<TY, ALIGN16>,        \
+      static_cast<TY*>(state.data_ptr()),                          \
+      static_cast<const float*>(correction.data_ptr()),            \
+      static_cast<const float*>(key.data_ptr()),                   \
+      static_cast<const float*>(decay.data_ptr()),                 \
+      static_cast<const int32_t*>(compact_slots.data_ptr()),       \
+      static_cast<const int32_t*>(compact_accepts.data_ptr()),     \
+      static_cast<const int32_t*>(compact_tracks.data_ptr()),      \
+      static_cast<const int32_t*>(compact_track_steps.data_ptr()), \
+      static_cast<const int32_t*>(compact_count.data_ptr()),       \
+      static_cast<int>(Layers.unwrap()),                           \
+      static_cast<int>(H.unwrap()),                                \
+      static_cast<int>(L.unwrap()),                                \
+      static_cast<int>(S.unwrap()),                                \
+      int64_t(state.stride(0)),                                    \
       int64_t(correction.stride(0)))
   if (is_type<bf16_t>(state.dtype())) {
     if (align16)
